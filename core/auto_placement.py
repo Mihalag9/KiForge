@@ -9,13 +9,13 @@
 - многопоточную обработку J, R_k и F;
 - локальную оптимизацию посредством swap и relocate.
 
-Метрика качества — суммарная длина воздушных связей: для каждой цепи
-берутся абсолютные центры падов и вычисляется длина минимального
-связывающего дерева (MST); сумма по всем цепям даёт длину связей
-(ratsnest), а не длину медных дорожек. В отчёте (initial/after/total)
-метрика всегда евклидова; целевая функция Fmin и локальная оптимизация
-используют выбранную пользователем метрику d. Число связей равно
-сумме (P_s - 1) по цепям (полю Links legacy-файла платы).
+Метрика качества — сумма длин MST между геометрическими центрами
+корпусов, подключённых к каждой цепи. Каждый корпус учитывается в цепи
+один раз независимо от числа его падов. Центр корпуса — центр локального
+геометрического bounding box. В отчёте (initial/after/total) метрика
+евклидова; целевая функция Fmin и локальная оптимизация используют
+выбранную пользователем метрику d. Число физических воздушных связей
+по-прежнему равно сумме (P_s - 1) по цепям (поле Links legacy-платы).
 """
 from __future__ import annotations
 
@@ -45,19 +45,22 @@ DistanceMetric = Literal["euclidean", "manhattan"]
 # этапами и запусками — создание пула на каждый вызов дороже вычислений.
 _THREAD_POOL_CACHE: dict[int, ThreadPoolExecutor] = {}
 
-# Целевой размер чанка в элементах матрицы расстояний (chunk, k, k).
-# Влияет только на скорость/память: пады независимы между кандидатами.
+# Целевой размер чанка для матрицы расстояний candidate × fixed.
+# При переносе корпуса меняется только одна точка на каждую цепь.
 _MST_CHUNK_ELEMS = 250_000
+
+# Порог включения распараллеливания кандидатов для одной общей цепи.
+# Меньшие задачи остаются последовательными из-за накладных расходов пула.
+_MST_PARALLEL_WORK_THRESHOLD = 800_000
 
 
 @dataclass
 class PlacementResult:
     """Итоги размещения и длины связей на разных этапах.
 
-    Все длины — суммарная длина воздушных связей: сумма длин
-    минимальных связывающих деревьев (MST) по падам каждой цепи,
-    евклидова метрика. Это длина связей (ratsnest), а не длина
-    медных дорожек.
+    Все длины — сумма MST между геометрическими центрами корпусов
+    каждой цепи (один центр на корпус), евклидова метрика. Это
+    оценочная метрика размещения, а не длина медных дорожек.
     """
 
     execution_time_sec: float
@@ -152,7 +155,6 @@ class AutoPlacer:
         min_clearance_mm: float = 1.0,
         max_grid_positions: int = 100_000,
         padding_mm: float | None = None,
-        relocate_window_mm: float | None = None,
     ):
         if not math.isfinite(float(grid_step_mm)) or grid_step_mm <= 0:
             raise ValueError("grid_step_mm должен быть конечным числом больше нуля")
@@ -217,14 +219,6 @@ class AutoPlacer:
         self.min_center_dist = float(min_center_dist_mm)
         self.max_search_expansions = max(1, int(max_search_expansions))
         self.chain_lambda = int(chain_lambda)
-        # Окно relocate в ЛО вокруг текущей позиции корпуса: число
-        # кандидатных позиций падает в разы, качество практически
-        # не меняется. None — поиск по всей области размещённых корпусов
-        # (прежнее поведение).
-        self.relocate_window_mm: float | None = (
-            None if relocate_window_mm is None
-            else float(relocate_window_mm)
-        )
 
         self.C = np.zeros((self.n, self.n), dtype=np.float64)
         self.nets_per_module: list[set[int]] = [set() for _ in range(self.n)]
@@ -245,37 +239,93 @@ class AutoPlacer:
         ] = [None] * self.n
         self._bbox_computed: list[bool] = [False] * self.n
 
-        # Геометрия цепей для метрики длины связей (заполняется в run()).
+        # Геометрия цепей. Пады сохраняются для физического количества
+        # воздушных связей, центры корпусов — для целевой функции MST.
         self.net_pad_offsets: dict[
             int, list[tuple[int, tuple[float, float]]]
         ] = {}
+        self.net_component_offsets: dict[
+            int, list[tuple[int, tuple[float, float]]]
+        ] = {}
+        self._center_offsets: list[tuple[float, float] | None] = [None] * self.n
         self.airwire_count: int = 0
 
     # ------------------------------------------------------------------
     # Геометрия цепей и метрика длины воздушных связей (MST по падам)
     # ------------------------------------------------------------------
     def _build_net_geometry(self) -> None:
-        """Собрать смещения падов цепей относительно origins корпусов.
+        """Собрать геометрию падов и центров корпусов для каждой цепи.
 
-        net_pad_offsets[net] — список (индекс корпуса, (dx, dy)) для
-        каждого пада цепи; смещение повёрнуто и зеркально вместе с
-        корпусом. Абсолютная позиция пада = origin корпуса + смещение,
-        поэтому при перемещении корпуса достаточно сдвинуть его пады
-        на новую позицию origin.
+        net_pad_offsets содержит все пады и используется для сохранения
+        прежнего физического счётчика воздушных связей.
+
+        net_component_offsets содержит по одной точке на корпус в каждой
+        цепи. Точка — центр локального bounding box корпуса относительно
+        origin, поэтому при перемещении меняются только координаты origin.
         """
         self.net_pad_offsets = {}
+        self.net_component_offsets = {}
+
         for module_idx, footprint in enumerate(self.modules):
             angle, mirrored = self._module_angle_mirrored(module_idx)
+            module_nets: set[int] = set()
+
             for pad in footprint.pads:
                 net = int(pad.net)
                 if net <= 0:
                     continue
+
+                module_nets.add(net)
                 dx, dy = self._transform_point(
-                    float(pad.x), float(pad.y), angle, mirrored)
+                    float(pad.x), float(pad.y), angle, mirrored
+                )
                 self.net_pad_offsets.setdefault(net, []).append(
                     (module_idx, (dx, dy))
                 )
+
+            if module_nets:
+                center_offset = self._module_center_offset(module_idx)
+                for net in sorted(module_nets):
+                    self.net_component_offsets.setdefault(net, []).append(
+                        (module_idx, center_offset)
+                    )
+
         self.airwire_count = self._calculate_connection_count()
+
+    def _module_center_offset(self, idx: int) -> tuple[float, float]:
+        """Центр bbox корпуса относительно origin с учётом поворота.
+
+        _local_bbox учитывает контурную графику и габариты падов. Центр
+        кэшируется, так как локальная геометрия не меняется при переносе.
+        """
+        cached = self._center_offsets[idx]
+        if cached is not None:
+            return cached
+
+        bbox = self._local_bbox(idx)
+        if bbox is None:
+            center = (0.0, 0.0)
+        else:
+            min_x, min_y, max_x, max_y = bbox
+            center = (
+                (min_x + max_x) / 2.0,
+                (min_y + max_y) / 2.0,
+            )
+
+        self._center_offsets[idx] = center
+        return center
+
+    def _net_component_points(
+        self, net: int, exclude_idx: int | None = None
+    ) -> list[tuple[float, float]]:
+        """Абсолютные центры корпусов, подключённых к цепи net."""
+        points: list[tuple[float, float]] = []
+        for module_idx, (dx, dy) in self.net_component_offsets.get(net, ()):
+            if module_idx == exclude_idx:
+                continue
+            ox, oy = self.positions[module_idx]
+            points.append((ox + dx, oy + dy))
+        return points
 
     def _net_pad_points(
         self, net: int, exclude_idx: int | None = None
@@ -387,6 +437,89 @@ class AutoPlacer:
             min_d = np.minimum(min_d, dist[rows, nearest, :])
         return total
 
+    @staticmethod
+    def _mst_length_one_moving_batch(
+        fixed_points: np.ndarray,
+        moving_points: np.ndarray,
+        metric: DistanceMetric = "euclidean",
+    ) -> np.ndarray:
+        """Точный MST для фиксированных точек и одной движущейся точки.
+
+        Матрица fixed × fixed строится один раз для всего набора кандидатов.
+        Для каждого кандидата дополнительно вычисляются только расстояния
+        до неподвижных точек. Сложность памяти O(m² + n·m), а не O(n·m²).
+        """
+        fixed = np.asarray(fixed_points, dtype=np.float64).reshape(-1, 2)
+        moving = np.asarray(moving_points, dtype=np.float64).reshape(-1, 2)
+        fixed_count = len(fixed)
+        candidate_count = len(moving)
+
+        if candidate_count == 0 or fixed_count == 0:
+            return np.zeros(candidate_count, dtype=np.float64)
+
+        fixed_dx = fixed[:, None, 0] - fixed[None, :, 0]
+        fixed_dy = fixed[:, None, 1] - fixed[None, :, 1]
+        moving_dx = moving[:, None, 0] - fixed[None, :, 0]
+        moving_dy = moving[:, None, 1] - fixed[None, :, 1]
+
+        if metric == "manhattan":
+            np.abs(fixed_dx, out=fixed_dx)
+            np.abs(fixed_dy, out=fixed_dy)
+            fixed_dx += fixed_dy
+            np.abs(moving_dx, out=moving_dx)
+            np.abs(moving_dy, out=moving_dy)
+            moving_dx += moving_dy
+        else:
+            np.hypot(fixed_dx, fixed_dy, out=fixed_dx)
+            np.hypot(moving_dx, moving_dy, out=moving_dx)
+
+        if fixed_count == 1:
+            return moving_dx[:, 0].copy()
+
+        rows = np.arange(candidate_count)
+        visited = np.zeros((candidate_count, fixed_count + 1), dtype=bool)
+        visited[:, 0] = True
+
+        min_dist = np.empty(
+            (candidate_count, fixed_count + 1), dtype=np.float64
+        )
+        min_dist[:, :fixed_count] = fixed_dx[0][None, :]
+        min_dist[:, fixed_count] = moving_dx[:, 0]
+        total = np.zeros(candidate_count, dtype=np.float64)
+
+        # В дереве уже есть одна фиксированная вершина. Осталось добавить
+        # fixed_count вершин: остальные fixed_count - 1 фиксированных
+        # точек и одну движущуюся.
+        for _ in range(fixed_count):
+            masked = np.where(visited, np.inf, min_dist)
+            nearest = np.argmin(masked, axis=1)
+            total += masked[rows, nearest]
+            visited[rows, nearest] = True
+
+            chose_moving = nearest == fixed_count
+            fixed_index = np.minimum(nearest, fixed_count - 1)
+
+            # Обновляем расстояния до всех фиксированных точек от вершины,
+            # которая только что вошла в дерево.
+            to_fixed = np.where(
+                chose_moving[:, None],
+                moving_dx,
+                fixed_dx[fixed_index],
+            )
+            min_dist[:, :fixed_count] = np.minimum(
+                min_dist[:, :fixed_count], to_fixed
+            )
+
+            # Обновляем расстояние до движущейся точки. После её выбора
+            # соответствующая вершина уже посещена и больше не выбирается.
+            to_moving = moving_dx[rows, fixed_index]
+            to_moving = np.where(chose_moving, 0.0, to_moving)
+            min_dist[:, fixed_count] = np.minimum(
+                min_dist[:, fixed_count], to_moving
+            )
+
+        return total
+
     def _nets_mst_sum(
         self, nets, metric: DistanceMetric | None = None
     ) -> float:
@@ -394,7 +527,7 @@ class AutoPlacer:
         metric = metric or self.distance_metric
         total = 0.0
         for net in nets:
-            points = self._net_pad_points(net)
+            points = self._net_component_points(net)
             if len(points) >= 2:
                 total += self._mst_length(points, metric)
         return total
@@ -405,19 +538,12 @@ class AutoPlacer:
         candidates: np.ndarray,
         metric: DistanceMetric | None = None,
     ) -> np.ndarray:
-        """Значения F для кандидатных позиций корпуса idx.
+        """Значения F для кандидатных позиций по центрам корпусов.
 
-        Для каждой цепи корпуса к падам остальных корпусов добавляются
-        пады кандидата в проверяемой позиции; длина MST такой цепи
-        суммируется по всем цепям корпуса. Меньшее значение — меньшая
-        длина воздушных связей платы. Цепи без падов на других корпусах
-        пропускаются: их MST не зависит от позиции кандидата.
-
-        При нескольких потоках задачи делятся по цепям: каждый поток
-        обрабатывает всех кандидатов одной цепи крупными массивами,
-        поэтому numpy чаще отпускает GIL и потоки дают реальное
-        ускорение. Сумма накапливается в порядке цепей — значения
-        совпадают с последовательным вариантом бит в бит.
+        Для каждой цепи к центрам остальных подключённых корпусов
+        добавляется один центр перемещаемого корпуса. Корпус учитывается
+        один раз вне зависимости от количества его падов на этой цепи.
+        Цепи без других корпусов не влияют на оценку кандидата.
         """
         candidates = np.asarray(candidates, dtype=np.float64)
         values = np.zeros(len(candidates), dtype=np.float64)
@@ -425,22 +551,22 @@ class AutoPlacer:
             return values
         metric = metric or self.distance_metric
 
+        center = np.asarray(
+            [self._module_center_offset(idx)], dtype=np.float64
+        )
         net_tasks = []
-        for net in self.nets_per_module[idx]:
-            offsets = self._module_net_offsets(idx, net)
+        for net in sorted(self.nets_per_module[idx]):
             fixed = np.asarray(
-                self._net_pad_points(net, exclude_idx=idx),
+                self._net_component_points(net, exclude_idx=idx),
                 dtype=np.float64,
             ).reshape(-1, 2)
-            m = len(fixed)
-            k = m + len(offsets)
-            if k < 2 or m == 0:
-                continue
-            net_tasks.append((offsets, fixed))
+            if len(fixed):
+                net_tasks.append((center, fixed))
 
         if not net_tasks:
             return values
 
+        # Основной параллельный путь: независимые цепи.
         if self.max_workers > 1 and len(net_tasks) >= 2 and len(candidates) >= 512:
             pool = self._shared_pool()
             vectors = list(pool.map(
@@ -453,6 +579,26 @@ class AutoPlacer:
             for vector in vectors:
                 values += vector
             return values
+
+        # Для одной цепи делим большой набор кандидатов между потоками.
+        # Для небольших задач накладные расходы пула выше выигрыша.
+        if self.max_workers > 1 and len(net_tasks) == 1:
+            offsets, fixed = net_tasks[0]
+            estimated_work = len(candidates) * len(fixed) * len(fixed)
+            if estimated_work >= _MST_PARALLEL_WORK_THRESHOLD:
+                worker_count = min(self.max_workers, len(candidates))
+                chunks = [
+                    part for part in np.array_split(candidates, worker_count)
+                    if len(part)
+                ]
+                vectors = list(self._shared_pool().map(
+                    self._net_mst_vector_task,
+                    [
+                        (offsets, fixed, part, metric)
+                        for part in chunks
+                    ],
+                ))
+                return np.concatenate(vectors, axis=0)
 
         for offsets, fixed in net_tasks:
             values += self._net_mst_vector(
@@ -467,24 +613,20 @@ class AutoPlacer:
         fixed: np.ndarray,
         metric: DistanceMetric,
     ) -> np.ndarray:
-        """MST-вектор одной цепи по всем кандидатам (чанки по памяти)."""
+        """MST-вектор центров корпусов одной цепи по кандидатам."""
         m = len(fixed)
-        k = m + len(offsets)
         result = np.empty(len(candidates), dtype=np.float64)
-        chunk_size = max(1, int(_MST_CHUNK_ELEMS // max(1, k * k)))
+        chunk_size = max(1, int(_MST_CHUNK_ELEMS // max(1, m)))
+
         for start in range(0, len(candidates), chunk_size):
             part = candidates[start:start + chunk_size]
-            cand_pts = part[:, None, :] + offsets[None, :, :]
-            pts = np.concatenate(
-                (
-                    np.broadcast_to(fixed, (len(part), m, 2)),
-                    cand_pts,
-                ),
-                axis=1,
+            moving_points = part + offsets[0]
+            result[start:start + chunk_size] = (
+                self._mst_length_one_moving_batch(
+                    fixed, moving_points, metric
+                )
             )
-            result[start:start + chunk_size] = self._mst_length_batch(
-                pts, metric
-            )
+
         return result
 
     def _net_mst_vector_task(self, args) -> np.ndarray:
@@ -495,19 +637,18 @@ class AutoPlacer:
     def _calculate_total_connection_length(
         self, metric: DistanceMetric | None = None
     ) -> float:
-        """Суммарная длина воздушных связей: сумма MST всех цепей по падам.
+        """Суммарная длина MST всех цепей по центрам корпусов.
 
-        Для каждой цепи берутся абсолютные центры падов всех корпусов и
-        считается длина минимального связывающего дерева. Отчётная метрика
-        всегда евклидова (metric=None); это длина связей (ratsnest),
-        а не длина медных дорожек.
+        Для каждой цепи берётся один геометрический центр каждого корпуса,
+        имеющего хотя бы один пад этой цепи. Отчётная метрика всегда
+        евклидова (metric=None); целевая функция использует выбранную метрику.
         """
         if self.n < 2:
             return 0.0
         metric = metric or "euclidean"
         total = 0.0
-        for net in self.net_pad_offsets:
-            points = self._net_pad_points(net)
+        for net in self.net_component_offsets:
+            points = self._net_component_points(net)
             if len(points) >= 2:
                 total += self._mst_length(points, metric)
         return total
@@ -1319,20 +1460,27 @@ class AutoPlacer:
         if not affected:
             return False
 
-        old_value = self._nets_mst_sum(affected)
-
         old_i = self.positions[i]
         old_j = self.positions[j]
+
+        # Проверяем границы до расчёта MST: обмен, при котором хотя бы
+        # один корпус выходит за рабочую область, заведомо недопустим.
+        if not (
+            self._in_bounds(i, *old_j)
+            and self._in_bounds(j, *old_i)
+        ):
+            return False
+
+        old_value = self._nets_mst_sum(affected)
+
         self.positions[i], self.positions[j] = old_j, old_i
         self.modules[i].po_x, self.modules[i].po_y = old_j
         self.modules[j].po_x, self.modules[j].po_y = old_i
 
-        valid = self._in_bounds(i, *old_j) and self._in_bounds(j, *old_i)
-        if valid:
-            valid = (
-                not self._check_overlap(i, *old_j)
-                and not self._check_overlap(j, *old_i)
-            )
+        valid = (
+            not self._check_overlap(i, *old_j)
+            and not self._check_overlap(j, *old_i)
+        )
 
         new_value = (
             self._nets_mst_sum(affected) if valid else math.inf
@@ -1380,13 +1528,6 @@ class AutoPlacer:
                         check_overlap=True,
                         grid_step=self.grid_step / grid_div,
                     )
-                    if len(candidates) and self.relocate_window_mm is not None:
-                        half = self.relocate_window_mm * (1 + attempt)
-                        mask = (
-                            (np.abs(candidates[:, 0] - x0) <= half)
-                            & (np.abs(candidates[:, 1] - y0) <= half)
-                        )
-                        candidates = candidates[mask]
                     if not len(candidates):
                         continue
 
@@ -1632,7 +1773,6 @@ def auto_place_board(
     board_margin_mm: float = 5.0,
     min_clearance_mm: float = 1.0,
     max_grid_positions: int = 100_000,
-    relocate_window_mm: float | None = None,
 ) -> PlacementResult:
     """Публичная обёртка над AutoPlacer.run()."""
     return AutoPlacer(
@@ -1650,5 +1790,4 @@ def auto_place_board(
         board_margin_mm=board_margin_mm,
         min_clearance_mm=min_clearance_mm,
         max_grid_positions=max_grid_positions,
-        relocate_window_mm=relocate_window_mm,
     ).run()
