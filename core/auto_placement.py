@@ -74,6 +74,8 @@ class PlacementResult:
     connection_pairs_count: int = 0     # пар корпусов с общими цепями
     initial_connection_length_mm: float = 0.0
     after_placement_connection_length_mm: float = 0.0
+    recovery_used: bool = False
+    rolled_back: bool = False
 
     @property
     def after_local_optimization_connection_length_mm(self) -> float:
@@ -1617,55 +1619,66 @@ class AutoPlacer:
 
         return improvements
 
-    # ------------------------------------------------------------------
-    # Основной цикл авторазмещения
-    # ------------------------------------------------------------------
-    def run(self) -> PlacementResult:
-        started = time.perf_counter()
+    @staticmethod
+    def _module_display_name(footprint) -> str:
+        """Обозначение компонента на плате (например DD4), затем имя корпуса."""
+        for text in getattr(footprint, "texts", ()):
+            if getattr(text, "kind", "") != "reference":
+                continue
+            label = str(getattr(text, "text", "")).strip()
+            if label and label != "REF**":
+                return label
+        return str(getattr(footprint, "name", "<без имени>"))
 
-        if self.n == 0:
-            return PlacementResult(
-                execution_time_sec=0.0,
-                component_count=0,
-                placed_count=0,
-                connection_count=0,
-                total_connection_length_mm=0.0,
-                placement_order=[],
-            )
+    def _reset_placement_state(
+        self, original_positions: list[tuple[float, float]]
+    ) -> None:
+        """Вернуть плату и состояние размещения к исходным координатам."""
+        self.positions = list(original_positions)
+        for footprint, (x, y) in zip(self.modules, original_positions):
+            footprint.po_x = float(x)
+            footprint.po_y = float(y)
 
-        self._build_connectivity_matrix()
-        self._build_net_geometry()
-        initial_length = self._calculate_total_connection_length()
-        self._place_anchor()
+        self.placed_indices.clear()
+        self.unplaced_indices = list(range(self.n))
+        self.placement_order.clear()
+        self.failed_to_place.clear()
+        self.anchor_index = None
+        self.fixed_indices.clear()
 
-        anchor_name = ""
-        if self.anchor_index is not None:
-            anchor_name = self.modules[self.anchor_index].name
+    def _place_remaining_components(
+        self, *, largest_first: bool = False
+    ) -> list[int]:
+        """Разместить оставшиеся корпуса и вернуть те, для которых не найдено место.
 
-        if self.n == 1:
-            elapsed = time.perf_counter() - started
-            return PlacementResult(
-                execution_time_sec=elapsed,
-                component_count=1,
-                placed_count=1,
-                connection_count=0,
-                total_connection_length_mm=0.0,
-                placement_order=list(self.placement_order),
-                anchor_name=anchor_name,
-                initial_connection_length_mm=initial_length,
-                after_placement_connection_length_mm=0.0,
-            )
-
+        В обычном режиме следующий корпус выбирается строго по выбранному
+        критерию J. В резервном режиме сначала рассматривается наибольший
+        Bounding Box; среди корпусов одинакового размера выбор по-прежнему
+        выполняется критерием J. Это не меняет обычный алгоритм, а применяется
+        только после неудачной попытки разместить всю плату.
+        """
         pending: list[int] = []
 
-        # Основной последовательный этап: выбор компонента по J,
-        # размещение — минимизацией F на допустимом множестве R_k.
         while self.unplaced_indices:
             j_values = self._calculate_J_all()
             if not len(j_values):
                 break
 
-            selected_local = int(np.argmax(j_values))
+            if largest_first:
+                sizes = np.asarray(
+                    [self._get_component_size(i) for i in self.unplaced_indices],
+                    dtype=np.float64,
+                )
+                largest_size = float(sizes.max())
+                largest_indices = np.flatnonzero(
+                    np.isclose(sizes, largest_size, rtol=0.0, atol=1e-9)
+                )
+                selected_local = int(
+                    largest_indices[np.argmax(j_values[largest_indices])]
+                )
+            else:
+                selected_local = int(np.argmax(j_values))
+
             chosen_idx = self.unplaced_indices[selected_local]
             best_position = None
 
@@ -1692,10 +1705,18 @@ class AutoPlacer:
             else:
                 self._commit_placement(chosen_idx, *best_position)
 
-        # Повторная попытка для отложенных компонентов с более мелкой сеткой.
-        if pending:
+        # Повторная попытка для отложенных корпусов с более мелкой сеткой.
+        retry_order = (
+            sorted(
+                pending,
+                key=self._get_component_size,
+                reverse=True,
+            )
+            if largest_first else list(pending)
+        )
+        if retry_order:
             remaining: list[int] = []
-            for idx in pending:
+            for idx in retry_order:
                 best_position = None
                 for grid_div in (4, 8):
                     for attempt in range(self.max_search_expansions):
@@ -1718,10 +1739,18 @@ class AutoPlacer:
                     self._commit_placement(idx, *best_position)
             pending = remaining
 
-        # Последняя попытка: вся рабочая область платы.
+        # Последняя попытка — вся рабочая область платы.
         if pending:
             remaining = []
-            for idx in pending:
+            retry_order = (
+                sorted(
+                    pending,
+                    key=self._get_component_size,
+                    reverse=True,
+                )
+                if largest_first else list(pending)
+            )
+            for idx in retry_order:
                 position = self._find_any_free_position(idx)
                 if position is None:
                     remaining.append(idx)
@@ -1729,8 +1758,103 @@ class AutoPlacer:
                     self._commit_placement(idx, *position)
             pending = remaining
 
-        for idx in pending:
-            self.failed_to_place.append(self.modules[idx].name)
+        return pending
+
+    def _layout_is_valid(self) -> bool:
+        """Проверить границы и отсутствие пересечений между всеми корпусами."""
+        if len(self.placed_indices) != self.n:
+            return False
+
+        for idx in self.placed_indices:
+            x, y = self.positions[idx]
+            if not self._in_bounds(idx, x, y):
+                return False
+            if self._check_overlap(idx, x, y):
+                return False
+        return True
+
+    # ------------------------------------------------------------------
+    # Основной цикл авторазмещения
+    # ------------------------------------------------------------------
+    def run(self) -> PlacementResult:
+        started = time.perf_counter()
+
+        if self.n == 0:
+            return PlacementResult(
+                execution_time_sec=0.0,
+                component_count=0,
+                placed_count=0,
+                connection_count=0,
+                total_connection_length_mm=0.0,
+                placement_order=[],
+            )
+
+        original_positions = [
+            (float(fp.po_x), float(fp.po_y)) for fp in self.modules
+        ]
+
+        self._build_connectivity_matrix()
+        self._build_net_geometry()
+        initial_length = self._calculate_total_connection_length()
+        self._place_anchor()
+
+        anchor_name = ""
+        if self.anchor_index is not None:
+            anchor_name = self.modules[self.anchor_index].name
+
+        if self.n == 1:
+            elapsed = time.perf_counter() - started
+            return PlacementResult(
+                execution_time_sec=elapsed,
+                component_count=1,
+                placed_count=1,
+                connection_count=0,
+                total_connection_length_mm=0.0,
+                placement_order=list(self.placement_order),
+                anchor_name=anchor_name,
+                initial_connection_length_mm=initial_length,
+                after_placement_connection_length_mm=0.0,
+            )
+
+        pending = self._place_remaining_components(largest_first=False)
+        recovery_used = False
+
+        # Если критерий связности оставил крупный корпус без свободного места,
+        # повторяем размещение с резервным порядком: крупные корпуса первыми.
+        # Внутри группы равных по площади корпусов снова действует выбранный J.
+        if pending:
+            recovery_used = True
+            self._reset_placement_state(original_positions)
+            self._place_anchor()
+            pending = self._place_remaining_components(largest_first=True)
+
+        if pending:
+            failed_names = [
+                self._module_display_name(self.modules[idx]) for idx in pending
+            ]
+            # Не оставляем частично переставленную плату, в которой корпуса,
+            # не прошедшие размещение, остались бы на прежних координатах и
+            # могли бы перекрываться с уже перемещёнными элементами.
+            self._reset_placement_state(original_positions)
+            elapsed = time.perf_counter() - started
+            self.failed_to_place = list(failed_names)
+            return PlacementResult(
+                execution_time_sec=elapsed,
+                component_count=self.n,
+                placed_count=0,
+                connection_count=self.airwire_count,
+                connection_pairs_count=self._calculate_connection_pairs_count(),
+                total_connection_length_mm=initial_length,
+                placement_order=[],
+                anchor_name=anchor_name,
+                failed_to_place=failed_names,
+                initial_connection_length_mm=initial_length,
+                after_placement_connection_length_mm=initial_length,
+                recovery_used=recovery_used,
+                rolled_back=True,
+            )
+
+        self.failed_to_place.clear()
 
         # Замер после последовательного этапа, до локальной оптимизации.
         after_placement_length = self._calculate_total_connection_length()
@@ -1741,6 +1865,29 @@ class AutoPlacer:
         after_local_optimization_length = (
             self._calculate_total_connection_length()
         )
+
+        if not self._layout_is_valid():
+            self._reset_placement_state(original_positions)
+            elapsed = time.perf_counter() - started
+            failed_names = [
+                self._module_display_name(fp) for fp in self.modules
+            ]
+            self.failed_to_place = list(failed_names)
+            return PlacementResult(
+                execution_time_sec=elapsed,
+                component_count=self.n,
+                placed_count=0,
+                connection_count=self.airwire_count,
+                connection_pairs_count=self._calculate_connection_pairs_count(),
+                total_connection_length_mm=initial_length,
+                placement_order=[],
+                anchor_name=anchor_name,
+                failed_to_place=failed_names,
+                initial_connection_length_mm=initial_length,
+                after_placement_connection_length_mm=initial_length,
+                recovery_used=recovery_used,
+                rolled_back=True,
+            )
 
         elapsed = time.perf_counter() - started
         return PlacementResult(
@@ -1755,6 +1902,8 @@ class AutoPlacer:
             failed_to_place=list(self.failed_to_place),
             initial_connection_length_mm=initial_length,
             after_placement_connection_length_mm=after_placement_length,
+            recovery_used=recovery_used,
+            rolled_back=False,
         )
 
 
