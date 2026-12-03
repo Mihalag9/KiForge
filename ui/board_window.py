@@ -253,14 +253,7 @@ class BoardWindow(QMainWindow):
                 else "Евклидова"
             )
 
-            if result.rolled_back:
-                status_prefix = (
-                    "Авторазмещение отменено: исходные координаты восстановлены. "
-                )
-            elif result.recovery_used:
-                status_prefix = "Авторазмещение выполнено с резервным порядком. "
-            else:
-                status_prefix = "Авторазмещение выполнено! "
+            status_prefix = "Авторазмещение выполнено! "
 
             self.statusBar().showMessage(
                 f"{status_prefix}"
@@ -273,16 +266,7 @@ class BoardWindow(QMainWindow):
             )
 
             details = (
-                (
-                    "Не удалось разместить все корпуса. "
-                    "Исходные координаты восстановлены.\n\n"
-                    if result.rolled_back
-                    else (
-                        "Авторазмещение завершено с резервным порядком "
-                        "(сначала крупные корпуса).\n\n"
-                        if result.recovery_used else "Авторазмещение завершено.\n\n"
-                    )
-                )
+                "Авторазмещение завершено.\n\n"
                 + f"Время выполнения: {result.execution_time_sec:.4f} сек\n"
                 f"Корпусов размещено: {result.placed_count} из {result.component_count}\n"
                 f"Воздушных связей: {result.connection_count} "
@@ -315,7 +299,7 @@ class BoardWindow(QMainWindow):
 
             QMessageBox.information(
                 self,
-                "Авторазмещение отменено" if result.rolled_back else "Авторазмещение завершено",
+                "Авторазмещение завершено",
                 details,
             )
 
