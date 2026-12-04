@@ -17,11 +17,19 @@ from PySide6.QtWidgets import (
 from core.board import Board
 from core.auto_placement import auto_place_board
 from core.commands import CommandStack, MoveModulesCommand
+from core.pairwise_placement import (
+    compare_variants,
+    pairwise_place_board,
+)
 from io_kicad import board_reader
 from ui.auto_placement_dialog import AutoPlacementSettingsDialog
 from ui.board_canvas import BoardView
 from ui.canvas import DEFAULT_LAYER_COLOR, LAYER_COLORS
 from ui.layers_panel import LayersPanel
+from ui.pairwise_placement_dialog import (
+    PairwisePlacementSettingsDialog,
+    PairwiseResultsDialog,
+)
 
 BOARD_LAYERS: list[tuple[str, str]] = [
     (name, LAYER_COLORS.get(name, DEFAULT_LAYER_COLOR))
@@ -112,6 +120,14 @@ class BoardWindow(QMainWindow):
         self.act_auto_place = QAction("Авторазмещение компонентов…", self)
         self.act_auto_place.triggered.connect(self.auto_place)
         menu.addAction(self.act_auto_place)
+
+        # Новое размещение парными перестановками — добавочный вариант:
+        # авторазмещение по связности остаётся в меню без изменений.
+        self.act_pairwise_place = QAction(
+            "Размещение парными перестановками…", self
+        )
+        self.act_pairwise_place.triggered.connect(self.pairwise_place)
+        menu.addAction(self.act_pairwise_place)
 
     def open_file(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -307,6 +323,133 @@ class BoardWindow(QMainWindow):
             QMessageBox.critical(
                 self,
                 "Ошибка авторазмещения",
+                f"Произошла ошибка:\n{error}",
+            )
+            traceback.print_exc()
+        finally:
+            self.unsetCursor()
+
+    def pairwise_place(self):
+        """Размещение парными перестановками (новый добавочный вариант)."""
+        if self.board is None:
+            QMessageBox.warning(
+                self,
+                "Размещение парными перестановками",
+                "Сначала откройте плату (.brd файл).",
+            )
+            return
+
+        if not self.board.modules:
+            QMessageBox.warning(
+                self,
+                "Размещение парными перестановками",
+                "На плате нет компонентов для размещения.",
+            )
+            return
+
+        dialog = PairwisePlacementSettingsDialog(
+            self, module_count=len(self.board.modules)
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        settings = dialog.settings()
+        compare = dialog.compare_mode()
+        variant_label = dialog.variant_combo.currentText()
+
+        confirmation = QMessageBox.question(
+            self,
+            "Размещение парными перестановками",
+            (
+                f"Будет обработано {len(self.board.modules)} корпусов.\n"
+                + (
+                    "Будут рассчитаны все четыре варианта для сравнения; "
+                    "координаты платы не изменятся.\n\n"
+                    if compare
+                    else "Текущие координаты корпусов будут изменены "
+                         "(отмена — Ctrl+Z).\n\n"
+                )
+                + f"Вариант: {variant_label}\n"
+                f"Начальное размещение: {dialog.initial_combo.currentText()}\n"
+                f"Метрика d: {dialog.distance_combo.currentText()}\n"
+                f"A = {settings['board_margin_mm']:.2f} мм, "
+                f"B = {settings['min_clearance_mm']:.2f} мм, "
+                f"C = {settings['grid_step_mm']:.3f} мм\n"
+                f"Локальная оптимизация: {dialog.local_opt_combo.currentText()}\n"
+                f"Потоки: {settings['max_workers']}\n\n"
+                "Продолжить?"
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if confirmation != QMessageBox.StandardButton.Yes:
+            return
+
+        self.setCursor(QCursor(Qt.CursorShape.WaitCursor))
+        try:
+            if compare:
+                # Сравнение вариантов: плата не изменяется.
+                results = compare_variants(self.board, **settings)
+                applied = False
+            else:
+                modules = list(self.board.modules)
+                old_positions = [
+                    (float(fp.po_x), float(fp.po_y)) for fp in modules
+                ]
+                result = pairwise_place_board(
+                    self.board,
+                    variant=dialog.variant_combo.currentData(),
+                    **settings,
+                )
+                # Результат — одна команда редактора: отменяется Ctrl+Z.
+                new_positions = [
+                    (float(fp.po_x), float(fp.po_y)) for fp in modules
+                ]
+                moves = [
+                    (fp, old, new)
+                    for fp, old, new in zip(
+                        modules, old_positions, new_positions
+                    )
+                    if new != old
+                ]
+                if moves:
+                    self._commands.push(MoveModulesCommand(moves))
+                results = [result]
+                applied = True
+
+            self.view.set_board(self.board)
+            self.view.update()
+
+            status_text = (
+                "Сравнение вариантов парных перестановок выполнено"
+                if compare
+                else "Размещение парными перестановками выполнено! "
+            )
+            best = min(
+                (r.final_score_mm for r in results), default=0.0
+            )
+            self.statusBar().showMessage(
+                f"{status_text}"
+                f"Лучший L: {best:.2f} мм  |  "
+                f"Время: {sum(r.execution_time_sec for r in results):.3f} с",
+                10000,
+            )
+
+            PairwiseResultsDialog(
+                results,
+                parent=self,
+                note=(
+                    "Плата не изменена: выберите вариант и запустите его "
+                    "отдельно для применения."
+                    if compare and not applied
+                    else ""
+                ),
+            ).exec()
+
+        except Exception as error:
+            QMessageBox.critical(
+                self,
+                "Ошибка размещения парными перестановками",
                 f"Произошла ошибка:\n{error}",
             )
             traceback.print_exc()
