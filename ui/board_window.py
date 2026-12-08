@@ -17,19 +17,14 @@ from PySide6.QtWidgets import (
 from core.board import Board
 from core.auto_placement import auto_place_board
 from core.commands import CommandStack, MoveModulesCommand
-from core.pairwise_placement import (
-    compare_variants,
-    pairwise_place_board,
-)
+from core.pairwise_placement import pairwise_place_board
 from io_kicad import board_reader
+from io_kicad import board_writer
 from ui.auto_placement_dialog import AutoPlacementSettingsDialog
 from ui.board_canvas import BoardView
 from ui.canvas import DEFAULT_LAYER_COLOR, LAYER_COLORS
 from ui.layers_panel import LayersPanel
-from ui.pairwise_placement_dialog import (
-    PairwisePlacementSettingsDialog,
-    PairwiseResultsDialog,
-)
+from ui.pairwise_placement_dialog import PairwisePlacementSettingsDialog
 
 BOARD_LAYERS: list[tuple[str, str]] = [
     (name, LAYER_COLORS.get(name, DEFAULT_LAYER_COLOR))
@@ -82,6 +77,19 @@ class BoardWindow(QMainWindow):
     def _build_menu(self):
         menu = self.menuBar().addMenu("Файл")
         menu.addAction("Открыть плату…", self.open_file)
+
+        # Сохранение платы в .brd — как у pbcad: Ctrl+S / Ctrl+Shift+S.
+        # После авторазмещения экспорт фиксирует новые координаты корпусов.
+        self.act_save = QAction("Сохранить", self)
+        self.act_save.setShortcuts(["Ctrl+S"])
+        self.act_save.triggered.connect(self.save_file)
+        menu.addAction(self.act_save)
+
+        self.act_save_as = QAction("Сохранить как…", self)
+        self.act_save_as.setShortcuts(["Ctrl+Shift+S"])
+        self.act_save_as.triggered.connect(self.save_file_as)
+        menu.addAction(self.act_save_as)
+
         menu.addSeparator()
         menu.addAction("Закрыть", self.close)
 
@@ -173,6 +181,70 @@ class BoardWindow(QMainWindow):
 
     def _on_layers_changed(self):
         self.view.set_visible_layers(self.layers.visible_layers())
+
+    # ------------------------------------------------------------------
+    # Экспорт платы в .brd
+    # ------------------------------------------------------------------
+
+    def save_file(self):
+        """Сохранить плату в текущий файл .brd (Ctrl+S)."""
+        if self.board is None:
+            QMessageBox.warning(
+                self,
+                "Сохранение",
+                "Сначала откройте плату (.brd файл).",
+            )
+            return
+        if self.current_path is None:
+            self.save_file_as()
+            return
+        self._save_brd(self.current_path)
+
+    def save_file_as(self):
+        """Сохранить плату в новый файл .brd (Ctrl+Shift+S)."""
+        if self.board is None:
+            QMessageBox.warning(
+                self,
+                "Сохранение",
+                "Сначала откройте плату (.brd файл).",
+            )
+            return
+        start = ""
+        if self.current_path is not None:
+            start = str(
+                self.current_path.with_name(
+                    self.current_path.stem + "_placed.brd"
+                )
+            )
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Сохранить плату",
+            start,
+            "Платы KiCad (*.brd);;Все файлы (*)",
+        )
+        if not path:
+            return
+        target = Path(path)
+        if target.suffix.lower() != ".brd":
+            target = target.with_suffix(".brd")
+        self._save_brd(target)
+
+    def _save_brd(self, path: Path):
+        """Записать текущее состояние платы (координаты корпусов) в .brd."""
+        try:
+            text = board_writer.write(self.board)
+            path.write_text(text, encoding="utf-8")
+        except Exception as error:
+            QMessageBox.critical(
+                self,
+                "Ошибка сохранения",
+                f"Не удалось сохранить плату:\n{error}",
+            )
+            traceback.print_exc()
+            return
+        self.current_path = path
+        self.setWindowTitle(f"KiForge — плата: {path.name}")
+        self.statusBar().showMessage(f"Сохранено: {path}", 5000)
 
     def auto_place(self):
         if self.board is None:
@@ -305,6 +377,10 @@ class BoardWindow(QMainWindow):
                 f"Максимальное количество потоков: {settings['max_workers']}\n\n"
                 "Порядок размещения:\n"
                 + ", ".join(result.placement_order)
+                + "\n\n"
+                "Результат в файл не записан автоматически: сохраните плату "
+                "через Файл → Сохранить (Ctrl+S) — новые координаты "
+                "корпусов будут экспортированы в .brd."
             )
 
             if result.failed_to_place:
@@ -347,104 +423,129 @@ class BoardWindow(QMainWindow):
             )
             return
 
-        dialog = PairwisePlacementSettingsDialog(
-            self, module_count=len(self.board.modules)
-        )
+        dialog = PairwisePlacementSettingsDialog(self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
         settings = dialog.settings()
-        compare = dialog.compare_mode()
         variant_label = dialog.variant_combo.currentText()
 
         confirmation = QMessageBox.question(
             self,
             "Размещение парными перестановками",
-            (
-                f"Будет обработано {len(self.board.modules)} корпусов.\n"
-                + (
-                    "Будут рассчитаны все четыре варианта для сравнения; "
-                    "координаты платы не изменятся.\n\n"
-                    if compare
-                    else "Текущие координаты корпусов будут изменены "
-                         "(отмена — Ctrl+Z).\n\n"
-                )
-                + f"Вариант: {variant_label}\n"
-                f"Начальное размещение: {dialog.initial_combo.currentText()}\n"
-                f"Метрика d: {dialog.distance_combo.currentText()}\n"
-                f"A = {settings['board_margin_mm']:.2f} мм, "
-                f"B = {settings['min_clearance_mm']:.2f} мм, "
-                f"C = {settings['grid_step_mm']:.3f} мм\n"
-                f"Локальная оптимизация: {dialog.local_opt_combo.currentText()}\n"
-                f"Потоки: {settings['max_workers']}\n\n"
-                "Продолжить?"
-            ),
+            f"Будет обработано {len(self.board.modules)} корпусов.\n"
+            "Текущие координаты корпусов будут изменены (отмена — Ctrl+Z).\n\n"
+            f"Вариант: {variant_label}\n"
+            f"Начальное размещение: {dialog.initial_combo.currentText()}\n"
+            f"Метрика d: {dialog.distance_combo.currentText()}\n"
+            f"A = {settings['board_margin_mm']:.2f} мм, "
+            f"B = {settings['min_clearance_mm']:.2f} мм, "
+            f"C = {settings['grid_step_mm']:.3f} мм\n"
+            f"Локальная оптимизация: {dialog.local_opt_combo.currentText()}\n"
+            f"Потоки: {settings['max_workers']}\n\n"
+            "Продолжить?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if confirmation != QMessageBox.StandardButton.Yes:
             return
 
+        modules = list(self.board.modules)
+        old_positions = [(float(fp.po_x), float(fp.po_y)) for fp in modules]
+
         self.setCursor(QCursor(Qt.CursorShape.WaitCursor))
         try:
-            if compare:
-                # Сравнение вариантов: плата не изменяется.
-                results = compare_variants(self.board, **settings)
-                applied = False
-            else:
-                modules = list(self.board.modules)
-                old_positions = [
-                    (float(fp.po_x), float(fp.po_y)) for fp in modules
-                ]
-                result = pairwise_place_board(
-                    self.board,
-                    variant=dialog.variant_combo.currentData(),
-                    **settings,
+            result = pairwise_place_board(
+                self.board,
+                variant=dialog.variant_combo.currentData(),
+                **settings,
+            )
+
+            # Результат — одна команда редактора: отменяется Ctrl+Z.
+            new_positions = [
+                (float(fp.po_x), float(fp.po_y)) for fp in modules
+            ]
+            moves = [
+                (fp, old, new)
+                for fp, old, new in zip(
+                    modules, old_positions, new_positions
                 )
-                # Результат — одна команда редактора: отменяется Ctrl+Z.
-                new_positions = [
-                    (float(fp.po_x), float(fp.po_y)) for fp in modules
-                ]
-                moves = [
-                    (fp, old, new)
-                    for fp, old, new in zip(
-                        modules, old_positions, new_positions
-                    )
-                    if new != old
-                ]
-                if moves:
-                    self._commands.push(MoveModulesCommand(moves))
-                results = [result]
-                applied = True
+                if new != old
+            ]
+            if moves:
+                self._commands.push(MoveModulesCommand(moves))
 
             self.view.set_board(self.board)
             self.view.update()
 
-            status_text = (
-                "Сравнение вариантов парных перестановок выполнено"
-                if compare
-                else "Размещение парными перестановками выполнено! "
-            )
-            best = min(
-                (r.final_score_mm for r in results), default=0.0
-            )
+            status_prefix = "Размещение парными перестановками выполнено! "
+
             self.statusBar().showMessage(
-                f"{status_text}"
-                f"Лучший L: {best:.2f} мм  |  "
-                f"Время: {sum(r.execution_time_sec for r in results):.3f} с",
+                f"{status_prefix}"
+                f"Время: {result.execution_time_sec:.3f} с  |  "
+                f"L: {result.final_score_mm:.2f} мм "
+                f"({result.improvement_percent:+.1f} %)  |  "
+                f"MST: {result.final_mst_mm:.2f} мм",
                 10000,
             )
 
-            PairwiseResultsDialog(
-                results,
-                parent=self,
-                note=(
-                    "Плата не изменена: выберите вариант и запустите его "
-                    "отдельно для применения."
-                    if compare and not applied
-                    else ""
-                ),
-            ).exec()
+            metric_name = (
+                "Манхэттенская"
+                if settings["distance_metric"] == "manhattan"
+                else "Евклидова"
+            )
+
+            details = (
+                "Размещение парными перестановками завершено.\n\n"
+                + f"Время выполнения: {result.execution_time_sec:.4f} сек\n"
+                f"Вариант: {variant_label}\n"
+                f"Начальное размещение: "
+                f"{dialog.initial_combo.currentText()}\n"
+                f"Директивный (неподвижный) элемент: "
+                f"{result.fixed_name or '—'}\n"
+                f"Корпусов обработано: {result.component_count} "
+                f"(подвижных: {result.movable_count})\n"
+                f"Обменов центрами: {result.swaps_applied}, "
+                f"переносов в свободные узлы: {result.moves_applied}\n"
+                f"Итераций (проходов): {result.iterations}\n\n"
+                "Критерий L = ½·ΣΣ r_ij·d_ij (формула 3.5.3), мм:\n"
+                f"  L до: {result.initial_score_mm:.2f}\n"
+                f"  L после перестановок: "
+                f"{result.after_swaps_score_mm:.2f}\n"
+                f"  L итоговое (после доводки): "
+                f"{result.final_score_mm:.2f}\n"
+                f"  Изменение за перестановки: "
+                f"{result.swaps_reduction_mm:+.2f} мм\n"
+                f"  Изменение за локальную оптимизацию: "
+                f"{result.local_opt_reduction_mm:+.2f} мм\n"
+                f"  Общее улучшение: {result.total_reduction_mm:+.2f} мм "
+                f"({result.improvement_percent:+.2f} %)\n\n"
+                "Метрика длины для сопоставления — сумма MST по "
+                "геометрическим центрам корпусов, подключённых к каждой "
+                "цепи (каждый корпус учитывается один раз; это не длина "
+                "медных дорожек):\n"
+                f"  MST до: {result.initial_mst_mm:.2f} мм\n"
+                f"  MST после: {result.final_mst_mm:.2f} мм "
+                f"({result.mst_reduction_percent:+.2f} %)\n\n"
+                f"Метрика d: {metric_name}\n"
+                f"A — отступ от контура: {settings['board_margin_mm']:.2f} мм\n"
+                f"B — минимальный зазор: "
+                f"{settings['min_clearance_mm']:.2f} мм\n"
+                f"C — шаг сетки: {settings['grid_step_mm']:.3f} мм\n"
+                f"Локальная оптимизация: "
+                f"{dialog.local_opt_combo.currentText()}\n"
+                f"Лимит итераций: {settings['max_iterations']}\n"
+                f"Максимальное количество потоков: {settings['max_workers']}\n\n"
+                "Результат в файл не записан автоматически: сохраните плату "
+                "через Файл → Сохранить (Ctrl+S) — новые координаты "
+                "корпусов будут экспортированы в .brd."
+            )
+
+            QMessageBox.information(
+                self,
+                "Размещение парными перестановками завершено",
+                details,
+            )
 
         except Exception as error:
             QMessageBox.critical(

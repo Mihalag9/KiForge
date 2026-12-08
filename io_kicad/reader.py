@@ -65,6 +65,13 @@ def _read_module(lines, i, to_mm=units_to_mm):
             i += 1; continue
         if s.startswith("$EndMODULE"):
             return fp, i + 1
+        if s.startswith("$SHAPE3D"):
+            # Блок 3D-модели сохраняем как есть в extra: его строки
+            # (Na/Sc/Of/Ro) не должны попадать в поля модуля — иначе
+            # Sc 3D-модели затирала Sc самого модуля, а сама строка Sc
+            # пропадала из блока при экспорте.
+            i = _copy_until_end(fp, lines, i, "$EndSHAPE3D")
+            continue
         if s.startswith("$PAD"):
             pad, i = _read_pad(lines, i + 1, to_mm)
             fp.pads.append(pad)
@@ -72,6 +79,18 @@ def _read_module(lines, i, to_mm=units_to_mm):
         _read_module_line(fp, s, to_mm)
         i += 1
     return fp, i
+
+
+def _copy_until_end(fp, lines, i, end_tag: str) -> int:
+    """Скопировать строки блока (с заголовком и end_tag) в fp.extra."""
+    n = len(lines)
+    while i < n:
+        s = lines[i].strip()
+        fp.extra.append(s)
+        i += 1
+        if s.startswith(end_tag):
+            break
+    return i
 
 
 def _read_module_line(fp: Footprint, s: str, to_mm=units_to_mm) -> None:
