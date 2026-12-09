@@ -1,65 +1,3 @@
-"""Итерационное размещение корпусов парными перестановками (лаб. работа №6).
-
-Модуль ДОБАВЛЯЕТ новый вариант авторазмещения и никак не изменяет
-существующий алгоритм размещения по связности (``core/auto_placement.py``).
-
-Реализуются 4 варианта алгоритма парных перестановок по ТЗ:
-
-1. ``matrix_classic``  — матричный классический: групповой (батчевый) обмен
-   независимых неконфликтующих пар геометрических центров корпусов за одну
-   итерацию. Кандидаты отбираются по приращениям ΔL без перемещения
-   элементов в пустые узлы сетки; на одной итерации применяется максимальный
-   набор непересекающихся пар.
-2. ``matrix_extended`` — матричный обновлённый: на каждой итерации
-   одновременно оцениваются парные обмены центров и перенос отдельных
-   корпусов в свободные узлы сетки с шагом C; жадно применяется пакет
-   неконфликтующих и несвязанных ходов.
-3. ``ordered_classic`` — упорядоченный классический: последовательный обход
-   подвижных компонентов, отсортированных по убыванию взвешенной связности;
-   очередной корпус ищет лучший обмен центрами среди ближайших соседей
-   (без переноса в пустоты).
-4. ``ordered_extended`` — тот же упорядоченный обход, но для каждого корпуса
-   дополнительно рассматривается перенос в свободные узлы дискретной сетки
-   с шагом C.
-
-Критерий оптимизации — суммарная длина минимальных связывающих деревьев
-(MST) цепей по геометрическим центрам корпусов; метрика расстояний d
-(евклидова или манхэттенская) задаёт и метрику MST. Приращение любого
-хода (обмен пары, перенос в свободный узел, микросмещение при доводке)
-считается как изменение этой длины:
-
-    ΔL = Σ_цепей (MST_после − MST_до),
-
-где в сумму входят все цепи, содержащие хотя бы один из перемещаемых
-корпусов. Отрицательное ΔL — ход уменьшает суммарную длину связей.
-Решения принимаются ровно по тому же критерию, который попадает в
-таблицы отчёта, поэтому ни этап парных перестановок, ни этап локальной
-оптимизации не могут ухудшить исходное размещение.
-
-Реализация ΔL — чистые функции ``swap_delta_mst`` и ``move_delta_mst``
-(векторизованный алгоритм Прима), тесты — ``tests/test_pairwise_mst.py``.
-
-Директивный элемент (ТЗ: способ фиксации неподвижного компонента) —
-``none`` / ``largest`` (по площади bbox) / ``most_connected`` (по сумме
-связей). Фиксированный корпус не участвует ни в обменах, ни в переносах.
-
-Локальная оптимизация (доводка) выполняется после завершения перестановок:
-микросмещения центров на d ∈ {C, C/2, C/4} по четырём направлениям;
-принимаются только улучшающие (по выбранному критерию ΔL) и геометрически
-допустимые смещения.
-
-Многопоточность: от 1 до 12 потоков (базовые сценарии ТЗ — 1, 2 и 4).
-Параллелятся только чистые пакетные
-расчёты (матрицы расстояний до свободных узлов, блоки оценок переносов);
-применение решений всегда последовательное, порядок применения фиксирован,
-поэтому результат детерминирован и не зависит от числа потоков.
-
-Геометрические ограничения (ТЗ): A — отступ bbox корпуса от контура платы
-Edge.Cuts, B — минимальный зазор между bbox корпусов, C — шаг сетки
-монтажного пространства. Обмены выполняются геометрическими центрами
-корпусов (не origin): origin пересчитывается как ``центр − смещение центра
-относительно origin`` для каждого корпуса индивидуально.
-"""
 from __future__ import annotations
 
 import math
@@ -113,23 +51,14 @@ _LOCAL_STEP_FACTOR: dict[str, float] = {
 
 InitialMode = Literal["grid_fill", "keep_current"]
 
-# Порог улучшения критерия, мм (как в существующем авторазмещении).
 _EPS_MM = 0.01
-# Допуск при проверке границ (как в AutoPlacer._in_bounds).
 _BOUNDS_EPS_MM = 0.01
-# Машинный допуск при проверке пересечений bbox.
 _GEOM_EPS = 1e-9
-# Минимальный размер блока кандидатов, передаваемого одному потоку.
 _CHUNK_MIN = 512
-# Верхняя граница числа рабочих потоков (диалоги предлагают 1–12).
 _MAX_WORKERS_LIMIT = 12
-# Максимальное число попыток уменьшить шаг сетки при нехватке узлов.
 _MAX_GRID_REFINEMENTS = 8
 
 
-# ----------------------------------------------------------------------
-# Чистые функции критерия (экспортируются для тестов и документации)
-# ----------------------------------------------------------------------
 def swap_delta_mst(
     centers: np.ndarray,
     net_members,
@@ -137,19 +66,6 @@ def swap_delta_mst(
     pairs: np.ndarray,
     metric: DistanceMetric = "euclidean",
 ) -> np.ndarray:
-    """ΔL обменов пар (m, 2) по сумме MST затронутых цепей.
-
-    Затронутыми для пары (i, j) считаются все цепи, в которых участвует
-    хотя бы один из обмениваемых корпусов. Возвращается (m,) значений
-    ΔL = Σ_цепей (MST_после − MST_до); отрицательное значение — обмен
-    уменьшает суммарную длину MST затронутых цепей.
-
-    net_members — список массивов индексов корпусов каждой цепи (только
-    цепи с двумя и более корпусами); module_nets — список списков
-    индексов цепей для каждого корпуса (в сквозной индексации цепей).
-    Цепь, содержащая оба корпуса, учитывается один раз и оценивается
-    при одновременной перестановке обоих.
-    """
     centers = np.asarray(centers, dtype=np.float64).reshape(-1, 2)
     pairs = np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
     total = np.zeros(len(pairs), dtype=np.float64)
@@ -164,7 +80,7 @@ def swap_delta_mst(
 
     for c in sorted(affected):
         members = [int(m) for m in net_members[c]]
-        base = centers[members]                        # (k, 2)
+        base = centers[members]
         rows = affected[c]
         before[rows] += AutoPlacer._mst_length(base, metric)
         batch = np.repeat(base[None, :, :], len(rows), axis=0)
@@ -187,12 +103,6 @@ def move_delta_mst(
     positions: np.ndarray,
     metric: DistanceMetric = "euclidean",
 ) -> np.ndarray:
-    """ΔL переносов корпуса idx в набор позиций по сумме MST его цепей.
-
-    Возвращается (m,) значений ΔL_(idx→f) = Σ_цепей(idx)
-    (MST_после − MST_до); отрицательное значение — перенос уменьшает
-    суммарную длину MST затронутых цепей.
-    """
     centers = np.asarray(centers, dtype=np.float64).reshape(-1, 2)
     positions = np.asarray(positions, dtype=np.float64).reshape(-1, 2)
     deltas = np.zeros(len(positions), dtype=np.float64)
@@ -203,7 +113,7 @@ def move_delta_mst(
         members = [int(m) for m in net_members[c]]
         if idx not in members:
             continue
-        base = centers[members]                        # (k, 2)
+        base = centers[members]
         fixed = np.array(
             [p for m, p in zip(members, base) if m != idx],
             dtype=np.float64,
@@ -219,7 +129,6 @@ def move_delta_mst(
 def _distance_matrix(
     a: np.ndarray, b: np.ndarray, metric: DistanceMetric = "euclidean"
 ) -> np.ndarray:
-    """Матрица попарных расстояний (len(a), len(b)) в выбранной метрике."""
     a = np.asarray(a, dtype=np.float64).reshape(-1, 2)
     b = np.asarray(b, dtype=np.float64).reshape(-1, 2)
     dx = a[:, None, 0] - b[None, :, 0]
@@ -229,15 +138,7 @@ def _distance_matrix(
     return np.hypot(dx, dy)
 
 
-# ----------------------------------------------------------------------
-# Геометрия корпуса (та же семантика, что в AutoPlacer)
-# ----------------------------------------------------------------------
 def _local_bbox(fp: Footprint) -> tuple[float, float, float, float] | None:
-    """Локальный bbox корпуса относительно origin (контур + габариты падов).
-
-    Логика повторяет ``AutoPlacer._local_bbox``: центры падов проходят
-    трансформацию корпуса, полуразмеры падов берутся в координатах платы.
-    """
     angle = fp.po_rotation / 10.0
     mirrored = fp.po_layer == 0
 
@@ -278,7 +179,6 @@ def _local_bbox(fp: Footprint) -> tuple[float, float, float, float] | None:
 
 
 def _module_display_name(fp: Footprint) -> str:
-    """Обозначение компонента (R1, DD4…), затем имя корпуса в библиотеке."""
     for text in getattr(fp, "texts", ()):
         if getattr(text, "kind", "") != "reference":
             continue
@@ -288,19 +188,8 @@ def _module_display_name(fp: Footprint) -> str:
     return fp.name
 
 
-# ----------------------------------------------------------------------
-# Результат размещения
-# ----------------------------------------------------------------------
 @dataclass
 class PairwisePlacementResult:
-    """Итоги размещения парными перестановками.
-
-    ``*_score_mm`` — критерий L = ½·ΣΣ r_ij·d_ij (мм, выбранная метрика d).
-    ``*_mst_mm`` — сопоставимая метрика существующего авторазмещения
-    (сумма MST по центрам корпусов каждой цепи, евклидова) для сравнения
-    двух алгоритмов между собой.
-    """
-
     variant: str
     execution_time_sec: float
     component_count: int
@@ -314,18 +203,12 @@ class PairwisePlacementResult:
     final_score_mm: float = 0.0
     initial_mst_mm: float = 0.0
     final_mst_mm: float = 0.0
-    # Длина связей (сумма MST по цепям, мм) в обеих метриках по фазам —
-    # для таблиц статистики отчёта («Евкл. после» / «Манх. после»):
-    # метрики вычисляются для одного и того же размещения независимо
-    # от метрики d, выбранной для оптимизации.
     initial_euclid_mm: float = 0.0
     initial_manh_mm: float = 0.0
     after_swaps_euclid_mm: float = 0.0
     after_swaps_manh_mm: float = 0.0
     final_euclid_mm: float = 0.0
     final_manh_mm: float = 0.0
-    # Времена фаз (сек): этап парных перестановок и этап локальной
-    # оптимизации; execution_time_sec по-прежнему — полное время.
     swaps_time_sec: float = 0.0
     local_opt_time_sec: float = 0.0
     iterations: int = 0
@@ -338,12 +221,10 @@ class PairwisePlacementResult:
 
     @property
     def swaps_reduction_mm(self) -> float:
-        """Уменьшение критерия за итерации парных перестановок."""
         return self.initial_score_mm - self.after_swaps_score_mm
 
     @property
     def local_opt_reduction_mm(self) -> float:
-        """Уменьшение критерия за локальную оптимизацию (доводку)."""
         return self.after_swaps_score_mm - self.final_score_mm
 
     @property
@@ -358,23 +239,12 @@ class PairwisePlacementResult:
 
     @property
     def mst_reduction_percent(self) -> float:
-        """Сопоставление с MST-метрикой существующего авторазмещения."""
         if abs(self.initial_mst_mm) < 1e-12:
             return 0.0
         return (self.initial_mst_mm - self.final_mst_mm) / self.initial_mst_mm * 100.0
 
 
-# ----------------------------------------------------------------------
-# Размещатель
-# ----------------------------------------------------------------------
 class PairwisePlacer:
-    """Итерационное размещение парными перестановками (4 варианта).
-
-    Размещатель работает с внутренней копией координат: плата не изменяется,
-    пока не вызван ``run(apply=True)``. Это позволяет выполнять сравнение
-    вариантов (``compare_variants``) без побочных эффектов.
-    """
-
     def __init__(
         self,
         board: Board,
@@ -448,9 +318,9 @@ class PairwisePlacer:
         self.variant: Variant = variant
         self.directive_element: DirectiveElement = directive_element
         self.metric: DistanceMetric = distance_metric
-        self.margin = float(board_margin_mm)          # A
-        self.clearance = float(min_clearance_mm)      # B
-        self.grid_step = float(grid_step_mm)          # C
+        self.margin = float(board_margin_mm)
+        self.clearance = float(min_clearance_mm)
+        self.grid_step = float(grid_step_mm)
         self.local_optimization: LocalOptimization = local_optimization
         self.local_step_factor = _LOCAL_STEP_FACTOR[local_optimization]
         self.max_workers = int(max_workers)
@@ -463,13 +333,9 @@ class PairwisePlacer:
         self.max_local_passes = int(max_local_passes)
         self.progress = progress
 
-        # --- состояние размещения (заполняется в run) -------------------
         self.R = np.zeros((self.n, self.n), dtype=np.float64)
         self.nets_per_module: list[set[int]] = [set() for _ in range(self.n)]
         self.net_modules: dict[int, list[int]] = {}
-        # Компактные структуры цепей для MST-критерия (заполняются в
-        # _build_connectivity_matrix): члены каждой цепи (ρ ≥ 2) и список
-        # цепей каждого корпуса в сквозной индексации 0..M-1.
         self._net_members: list[np.ndarray] = []
         self._module_nets: list[list[int]] = []
         self.offset = np.zeros((self.n, 2), dtype=np.float64)
@@ -486,11 +352,7 @@ class PairwisePlacer:
         self._pool: ThreadPoolExecutor | None = None
         self.score_history: list[float] = []
 
-    # ------------------------------------------------------------------
-    # Инфраструктура многопоточности (детерминированная)
-    # ------------------------------------------------------------------
     def _shared_pool(self) -> ThreadPoolExecutor:
-        """Ленивый пул потоков; создаётся только при max_workers > 1."""
         if self._pool is None:
             self._pool = ThreadPoolExecutor(
                 max_workers=self.max_workers,
@@ -499,14 +361,6 @@ class PairwisePlacer:
         return self._pool
 
     def _map_chunks(self, fn, items):
-        """Детерминированный параллельный map по блокам элементов.
-
-        Элементы делятся на ``max_workers`` непрерывных блоков (np.array_split),
-        каждый блок обрабатывается чистой функцией ``fn``, результаты
-        склеиваются в исходном порядке. Порядок и значения результата не
-        зависят от числа потоков. При max_workers == 1 или маленьком объёме
-        данных вычисление выполняется последовательно.
-        """
         items = list(items)
         if not items:
             return []
@@ -520,15 +374,7 @@ class PairwisePlacer:
         if self.progress is not None:
             self.progress(stage, min(1.0, max(0.0, fraction)))
 
-    # ------------------------------------------------------------------
-    # Подготовка данных
-    # ------------------------------------------------------------------
     def _build_connectivity_matrix(self) -> None:
-        """Матрица связности r_ij — формула (3.3.2), как в AutoPlacer.
-
-        ρ_s — число различных корпусов цепи s, P_s — число падов цепи,
-        ω_s = P_s / P_ср, вклад цепи: ((ρ_s + λ) / ρ_s) · ω_s.
-        """
         net_to_modules: dict[int, list[int]] = {}
         net_pad_count: dict[int, int] = {}
         self.nets_per_module = []
@@ -549,8 +395,6 @@ class PairwisePlacer:
             net: mods for net, mods in net_to_modules.items() if len(mods) >= 2
         }
 
-        # Компактная индексация цепей для MST-критерия: 0..M-1, только
-        # цепи с двумя и более корпусами (у одиночных MST = 0 всегда).
         nets_sorted = sorted(self.net_modules)
         net_index = {net: c for c, net in enumerate(nets_sorted)}
         self._net_members = [
@@ -588,11 +432,9 @@ class PairwisePlacer:
                     self.R[j, i] += weight
 
     def _build_geometry(self) -> None:
-        """Смещение центра bbox относительно origin и полуразмеры bbox."""
         for idx, fp in enumerate(self.modules):
             bbox = _local_bbox(fp)
             if bbox is None:
-                # Заглушка ±5 мм — как в AutoPlacer._get_component_bbox.
                 self.offset[idx] = (0.0, 0.0)
                 self.half[idx] = (5.0, 5.0)
                 self.area[idx] = 100.0
@@ -603,7 +445,6 @@ class PairwisePlacer:
             self.area[idx] = max(0.0, (x2 - x1) * (y2 - y1))
 
     def _board_bounds(self) -> tuple[float, float, float, float]:
-        """Границы платы по слою Edge.Cuts (fallback — как в AutoPlacer)."""
         edge = [d for d in self.board.drawings if d.layer == "Edge.Cuts"]
         if not edge:
             if self.modules:
@@ -635,7 +476,6 @@ class PairwisePlacer:
         return min(xs), min(ys), max(xs), max(ys)
 
     def _build_grid(self) -> None:
-        """Узлы монтажного пространства: сетка с шагом C внутри A-отступа."""
         min_x, min_y, max_x, max_y = self._board_bounds()
         x_min = min_x + self.margin
         y_min = min_y + self.margin
@@ -655,7 +495,6 @@ class PairwisePlacer:
             )
             if len(nodes) >= self.n:
                 break
-            # Узлов меньше, чем корпусов, — уменьшаем шаг сетки вдвое.
             step /= 2.0
         if len(nodes) < self.n:
             raise ValueError(
@@ -668,11 +507,7 @@ class PairwisePlacer:
         self.free_mask = np.ones(len(self.node_xy), dtype=bool)
         self.node_of = np.full(self.n, -1, dtype=int)
 
-    # ------------------------------------------------------------------
-    # Начальное размещение
-    # ------------------------------------------------------------------
     def _choose_fixed_module(self) -> None:
-        """Директивный элемент: фиксируется и не участвует в перестановках."""
         self.fixed.fill(False)
         self.fixed_idx = None
         if self.n == 0:
@@ -686,17 +521,6 @@ class PairwisePlacer:
             self.fixed[self.fixed_idx] = True
 
     def _initial_placement(self) -> None:
-        """Начальное размещение на узлах сетки.
-
-        ``grid_fill`` — произвольное начальное размещение: модули занимают
-        узлы сетки в порядке удаления от центра платы (без учёта связей);
-        директивный корпус размещается первым.
-
-        ``keep_current`` — минимальное возмущение текущего состояния: каждый
-        корпус притягивается к ближайшему свободному узлу, у которого прошло
-        геометрические проверки. Корпус, не нашедший допустимого узла,
-        остаётся на текущей непрерывной позиции (без узла).
-        """
         self.origin = np.array(
             [[float(fp.po_x), float(fp.po_y)] for fp in self.modules],
             dtype=np.float64,
@@ -750,7 +574,7 @@ class PairwisePlacer:
                         "монтажного пространства без нарушения отступа A "
                         "и зазора B. Уменьшите A/B или шаг C."
                     )
-        else:  # keep_current
+        else:
             order = list(range(self.n))
             if self.fixed_idx is not None:
                 order.remove(self.fixed_idx)
@@ -775,23 +599,13 @@ class PairwisePlacer:
                     self.node_of[idx] = node_i
                     self.free_mask[node_i] = False
                     break
-                # Не нашёл допустимый узел — остаётся на текущей позиции.
 
-    # ------------------------------------------------------------------
-    # Геометрическая допустимость
-    # ------------------------------------------------------------------
     def _positions_ok(
         self,
         idx: int,
         centers: np.ndarray,
         exclude: int = -1,
     ) -> np.ndarray:
-        """Допустимость позиций корпуса idx (вектор по блоку кандидатов).
-
-        Проверяются отступ A (bbox внутри контура, сжатого на A) и зазор B
-        (расширенные на B/2 bbox не пересекаются с bbox остальных корпусов).
-        Логика повторяет ``AutoPlacer._in_bounds`` и ``_check_overlap``.
-        """
         centers = np.asarray(centers, dtype=np.float64).reshape(-1, 2)
         ok = np.ones(len(centers), dtype=bool)
 
@@ -810,7 +624,7 @@ class PairwisePlacer:
             k for k in range(self.n) if k != idx and k != exclude
         ]
         if others and ok.any():
-            other_centers = self.center[others]              # (m,2)
+            other_centers = self.center[others]
             sum_x = self.half[others, 0] + hx + self.clearance
             sum_y = self.half[others, 1] + hy + self.clearance
 
@@ -826,36 +640,19 @@ class PairwisePlacer:
         return ok
 
     def _swap_legal(self, i: int, j: int) -> bool:
-        """Обмен центрами i и j допустим по A и B (партнёр исключается)."""
         if not self._positions_ok(i, self.center[j][None, :], exclude=j)[0]:
             return False
         return self._positions_ok(j, self.center[i][None, :], exclude=i)[0]
 
     def _move_legal(self, idx: int, position: np.ndarray) -> bool:
-        """Перенос корпуса idx в позицию допустим по A и B."""
         return bool(self._positions_ok(idx, np.asarray(position)[None, :])[0])
 
-    # ------------------------------------------------------------------
-    # Критерий и MST-метрика
-    # ------------------------------------------------------------------
     def _score(self) -> float:
-        """Текущее значение критерия оптимизации.
-
-        Суммарная длина MST цепей в рабочей метрике — тот же критерий,
-        по которому принимаются решения и который попадает в таблицы
-        отчёта.
-        """
         if self.n < 2:
             return 0.0
         return self._mst_score(self.metric)
 
     def _mst_score(self, metric: DistanceMetric = "euclidean") -> float:
-        """Сопоставимая метрика: сумма MST цепей по центрам корпусов.
-
-        Один центр на корпус — как в отчёте существующего авторазмещения
-        (``PlacementResult``). Метрика расстояния выбирается параметром:
-        таблицы статистики используют и евклидов, и манхэттенский варианты.
-        """
         if self.n < 2:
             return 0.0
         total = 0.0
@@ -865,11 +662,7 @@ class PairwisePlacer:
                 total += AutoPlacer._mst_length(points, metric)
         return total
 
-    # ------------------------------------------------------------------
-    # Приращения
-    # ------------------------------------------------------------------
     def _free_node_positions(self) -> np.ndarray:
-        """Координаты свободных узлов сетки (m,2)."""
         free_indices = np.flatnonzero(self.free_mask)
         if not len(free_indices):
             return np.zeros((0, 2), dtype=np.float64)
@@ -881,11 +674,6 @@ class PairwisePlacer:
     def _free_node_order_for_module(
         self, idx: int, free_positions: np.ndarray
     ) -> np.ndarray:
-        """Свободные узлы, рассматриваемые для корпуса idx.
-
-        Не более ``max_free_candidates`` ближайших к корпусу узлов
-        (0 — без ограничения); порядок детерминированный.
-        """
         total = len(free_positions)
         cap = self.max_free_candidates
         if cap and total > cap:
@@ -896,7 +684,6 @@ class PairwisePlacer:
         return np.arange(total)
 
     def _swap_mst_deltas_for_pairs(self, pairs: np.ndarray) -> np.ndarray:
-        """ΔL обменов пар по сумме MST затронутых цепей."""
         return swap_delta_mst(
             self.center,
             self._net_members,
@@ -908,7 +695,6 @@ class PairwisePlacer:
     def _move_mst_deltas_for_module(
         self, idx: int, positions: np.ndarray
     ) -> np.ndarray:
-        """ΔL переносов корпуса idx по сумме MST его цепей."""
         positions = np.asarray(positions, dtype=np.float64)
         if not len(positions):
             return np.zeros(0, dtype=np.float64)
@@ -925,15 +711,7 @@ class PairwisePlacer:
         )
         return np.concatenate(pieces)
 
-    # ------------------------------------------------------------------
-    # Применение действий
-    # ------------------------------------------------------------------
     def _apply_swap(self, i: int, j: int) -> None:
-        """Обмен геометрическими центрами корпусов i и j.
-
-        Origin пересчитывается индивидуально: origin_new = центр_приёмник −
-        смещение центра корпуса относительно собственного origin.
-        """
         center_i = self.center[i].copy()
         center_j = self.center[j].copy()
         self.center[i] = center_j
@@ -943,14 +721,12 @@ class PairwisePlacer:
         self.node_of[i], self.node_of[j] = self.node_of[j], self.node_of[i]
 
     def _apply_move(self, idx: int, position: np.ndarray) -> None:
-        """Перенос корпуса idx в позицию (узел сетки или точка доводки)."""
         old_node = self.node_of[idx]
         if old_node >= 0:
             self.free_mask[old_node] = True
         self.center[idx] = np.asarray(position, dtype=np.float64)
         self.origin[idx] = self.center[idx] - self.offset[idx]
         self.node_of[idx] = -1
-        # Если новая позиция точно совпадает со свободным узлом — занять его.
         if len(self.node_xy):
             node = int(np.argmin(
                 ((self.node_xy - self.center[idx]) ** 2).sum(axis=1)
@@ -963,20 +739,13 @@ class PairwisePlacer:
                 self.node_of[idx] = node
                 self.free_mask[node] = False
 
-    # ------------------------------------------------------------------
-    # Вариант «матричный» (классический / обновлённый)
-    # ------------------------------------------------------------------
     def _run_matrix(self, extended: bool) -> tuple[int, int]:
-        """Батчевые итерации матричного варианта. Возвращает (обмены, переносы)."""
         swaps = 0
         moves = 0
 
         for iteration in range(self.max_iterations):
             candidates: list[tuple[float, int, int, int]] = []
 
-            # ΔL обменов по сумме MST затронутых цепей: пары с
-            # директивным корпусом исключаются маской; отрицательное
-            # значение — выигрыш.
             rows, cols = np.triu_indices(self.n, k=1)
             open_pair = ~(self.fixed[rows] | self.fixed[cols])
             pairs = np.stack(
@@ -996,8 +765,6 @@ class PairwisePlacer:
                     movable_indices = [
                         i for i in range(self.n) if not self.fixed[i]
                     ]
-                    # ΔL переносов по сумме MST цепей корпуса
-                    # (не более max_free_candidates ближайших узлов).
                     for idx in movable_indices:
                         order = self._free_node_order_for_module(
                             idx, free_positions
@@ -1016,10 +783,6 @@ class PairwisePlacer:
             if not candidates:
                 break
 
-            # Жадный отбор максимального набора независимых ходов: пары
-            # сортируются по возрастанию ΔL (наибольшее улучшение первым);
-            # модули кандидата не должны пересекаться с уже принятыми и не
-            # должны быть связаны с ними (r = 0) — учебник, РАЗДЕЛ 3.5.
             candidates.sort(key=lambda c: (c[0], c[1], c[2], c[3]))
             used_modules: set[int] = set()
             accepted_modules: set[int] = set()
@@ -1065,18 +828,13 @@ class PairwisePlacer:
 
         return swaps, moves
 
-    # ------------------------------------------------------------------
-    # Вариант «упорядоченный» (классический / обновлённый)
-    # ------------------------------------------------------------------
     def _ordered_order(self) -> list[int]:
-        """Подвижные корпуса по убыванию взвешенной связности (3.4.6)."""
         movable = [i for i in range(self.n) if not self.fixed[i]]
         return sorted(
             movable, key=lambda i: (-float(self.R[i].sum()), i)
         )
 
     def _nearest_neighbors(self, idx: int) -> list[int]:
-        """K ближайших подвижных соседей корпуса (детерминированный порядок)."""
         others = [i for i in range(self.n) if i != idx and not self.fixed[i]]
         if not others:
             return []
@@ -1090,7 +848,6 @@ class PairwisePlacer:
         return [int(others[k]) for k in ranked[: self.neighbors]]
 
     def _run_ordered(self, extended: bool) -> tuple[int, int]:
-        """Проходы упорядоченного варианта. Возвращает (обмены, переносы)."""
         swaps = 0
         moves = 0
         order = self._ordered_order()
@@ -1145,9 +902,6 @@ class PairwisePlacer:
                 if not candidates:
                     continue
 
-                # Лучшее улучшающее действие среди соседей/узлов; при
-                # равенстве значений — детерминированный порядок (тип,
-                # индекс). Недопустимые по геометрии пропускаются.
                 candidates.sort(key=lambda c: (c[0], c[1], c[2]))
                 applied = False
                 for value, kind, target in candidates:
@@ -1178,11 +932,7 @@ class PairwisePlacer:
 
         return swaps, moves
 
-    # ------------------------------------------------------------------
-    # Локальная оптимизация (доводка)
-    # ------------------------------------------------------------------
     def _local_optimization(self) -> int:
-        """Доводка микросмещениями d ∈ {C, C/2, C/4}. Число применённых шагов."""
         if self.local_step_factor <= 0.0 or self.n == 0:
             return 0
         step = self.local_step_factor * self.grid_step
@@ -1219,11 +969,7 @@ class PairwisePlacer:
 
         return applied
 
-    # ------------------------------------------------------------------
-    # Основной цикл
-    # ------------------------------------------------------------------
     def run(self, apply: bool = True) -> PairwisePlacementResult:
-        """Выполнить размещение; при apply=True записать координаты в плату."""
         started = time.perf_counter()
 
         result = PairwisePlacementResult(
@@ -1318,21 +1064,16 @@ class PairwisePlacer:
         return result
 
     def _write_origins(self) -> None:
-        """Записать рассчитанные origins в корпуса платы (мм)."""
         for idx, fp in enumerate(self.modules):
             fp.po_x = float(self.origin[idx, 0])
             fp.po_y = float(self.origin[idx, 1])
 
     def close(self) -> None:
-        """Освободить пул потоков (для повторного использования процесса)."""
         if self._pool is not None:
             self._pool.shutdown(wait=True)
             self._pool = None
 
 
-# ----------------------------------------------------------------------
-# Публичные обёртки
-# ----------------------------------------------------------------------
 def pairwise_place_board(
     board: Board,
     variant: Variant = "matrix_classic",
@@ -1353,7 +1094,6 @@ def pairwise_place_board(
     apply: bool = True,
     progress: Callable[[str, float], None] | None = None,
 ) -> PairwisePlacementResult:
-    """Публичная обёртка над PairwisePlacer.run()."""
     placer = PairwisePlacer(
         board=board,
         variant=variant,
@@ -1384,11 +1124,6 @@ def compare_variants(
     variants: tuple[Variant, ...] = VARIANTS,
     **common_params,
 ) -> list[PairwisePlacementResult]:
-    """Прогнать несколько вариантов на одинаковых начальных условиях.
-
-    Плата не изменяется (apply=False); все варианты стартуют с одного и
-    того же начального размещения, заданного параметрами common_params.
-    """
     results: list[PairwisePlacementResult] = []
     for variant in variants:
         results.append(
