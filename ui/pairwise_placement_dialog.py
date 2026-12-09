@@ -150,12 +150,14 @@ class PairwisePlacementSettingsDialog(QDialog):
         form.addRow("Локальная оптимизация:", self.local_opt_combo)
 
         self.workers_spin = QSpinBox()
-        self.workers_spin.setRange(1, 4)
+        self.workers_spin.setRange(1, 12)
         self.workers_spin.setValue(1)
         self.workers_spin.setToolTip(
-            "Количество рабочих потоков: 1, 2 или 4 (ТЗ). Параллелятся только "
+            "Количество рабочих потоков: 1–12. Параллелятся только "
             "пакетные оценки кандидатов; применение решений последовательное, "
-            "результат детерминирован и не зависит от числа потоков."
+            "результат детерминирован и не зависит от числа потоков. "
+            "Для маленьких плат большие значения не дают выигрыша — "
+            "растут только накладные расходы."
         )
         form.addRow("Количество потоков:", self.workers_spin)
 

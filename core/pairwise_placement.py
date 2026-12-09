@@ -52,7 +52,8 @@ d_ij — расстояние между центрами корпусов (ев
 микросмещения центров на d ∈ {C, C/2, C/4} по четырём направлениям;
 принимаются только улучшающие и геометрически допустимые смещения.
 
-Многопоточность: 1, 2 или 4 потока. Параллелятся только чистые пакетные
+Многопоточность: от 1 до 12 потоков (базовые сценарии ТЗ — 1, 2 и 4).
+Параллелятся только чистые пакетные
 расчёты (матрицы расстояний до свободных узлов, блоки оценок переносов);
 применение решений всегда последовательное, порядок применения фиксирован,
 поэтому результат детерминирован и не зависит от числа потоков.
@@ -91,10 +92,10 @@ VARIANTS: tuple[Variant, ...] = (
 )
 
 VARIANT_LABELS: dict[str, str] = {
-    "matrix_classic": "Матричный классический",
-    "matrix_extended": "Матричный обновлённый",
-    "ordered_classic": "Упорядоченный классический",
-    "ordered_extended": "Упорядоченный обновлённый",
+    "matrix_classic": "Сапрыкин классический",
+    "matrix_extended": "Сапрыкин модифицированный",
+    "ordered_classic": "Селютин классический",
+    "ordered_extended": "Селютин модифицированный",
 }
 
 DirectiveElement = Literal["none", "largest", "most_connected"]
@@ -124,6 +125,8 @@ _BOUNDS_EPS_MM = 0.01
 _GEOM_EPS = 1e-9
 # Минимальный размер блока кандидатов, передаваемого одному потоку.
 _CHUNK_MIN = 512
+# Верхняя граница числа рабочих потоков (диалоги предлагают 1–12).
+_MAX_WORKERS_LIMIT = 12
 # Максимальное число попыток уменьшить шаг сетки при нехватке узлов.
 _MAX_GRID_REFINEMENTS = 8
 
@@ -275,6 +278,20 @@ class PairwisePlacementResult:
     final_score_mm: float = 0.0
     initial_mst_mm: float = 0.0
     final_mst_mm: float = 0.0
+    # Длина связей (сумма MST по цепям, мм) в обеих метриках по фазам —
+    # для таблиц статистики отчёта («Евкл. после» / «Манх. после»):
+    # метрики вычисляются для одного и того же размещения независимо
+    # от метрики d, выбранной для оптимизации.
+    initial_euclid_mm: float = 0.0
+    initial_manh_mm: float = 0.0
+    after_swaps_euclid_mm: float = 0.0
+    after_swaps_manh_mm: float = 0.0
+    final_euclid_mm: float = 0.0
+    final_manh_mm: float = 0.0
+    # Времена фаз (сек): этап парных перестановок и этап локальной
+    # оптимизации; execution_time_sec по-прежнему — полное время.
+    swaps_time_sec: float = 0.0
+    local_opt_time_sec: float = 0.0
     iterations: int = 0
     swaps_applied: int = 0
     moves_applied: int = 0
@@ -359,10 +376,11 @@ class PairwisePlacer:
             raise ValueError(
                 "local_optimization должен быть 'off', 'C', 'C/2' или 'C/4'"
             )
-        if int(max_workers) not in (1, 2, 4):
+        if not 1 <= int(max_workers) <= _MAX_WORKERS_LIMIT:
             raise ValueError(
-                "max_workers должен быть 1, 2 или 4 (ТЗ лаб. работы №6); "
-                "результат детерминирован при любом числе потоков"
+                "max_workers должен быть в диапазоне от 1 до "
+                f"{_MAX_WORKERS_LIMIT}; результат детерминирован "
+                "при любом числе потоков"
             )
         if not math.isfinite(float(grid_step_mm)) or grid_step_mm <= 0:
             raise ValueError("grid_step_mm должен быть конечным числом больше нуля")
@@ -772,11 +790,12 @@ class PairwisePlacer:
             return 0.0
         return 0.5 * float((self.R * self._d_matrix()).sum())
 
-    def _mst_score(self) -> float:
+    def _mst_score(self, metric: DistanceMetric = "euclidean") -> float:
         """Сопоставимая метрика: сумма MST цепей по центрам корпусов.
 
-        Евклидова метрика, один центр на корпус — как в отчёте
-        существующего авторазмещения (``PlacementResult``).
+        Один центр на корпус — как в отчёте существующего авторазмещения
+        (``PlacementResult``). Метрика расстояния выбирается параметром:
+        таблицы статистики используют и евклидов, и манхэттенский варианты.
         """
         if self.n < 2:
             return 0.0
@@ -784,7 +803,7 @@ class PairwisePlacer:
         for mods in self.net_modules.values():
             points = [tuple(self.center[i]) for i in mods]
             if len(points) >= 2:
-                total += AutoPlacer._mst_length(points, "euclidean")
+                total += AutoPlacer._mst_length(points, metric)
         return total
 
     # ------------------------------------------------------------------
@@ -1196,6 +1215,8 @@ class PairwisePlacer:
 
         result.initial_score_mm = self._score()
         result.initial_mst_mm = self._mst_score()
+        result.initial_euclid_mm = self._mst_score("euclidean")
+        result.initial_manh_mm = self._mst_score("manhattan")
         self.score_history = [result.initial_score_mm]
         result.iterations = 0
 
@@ -1203,6 +1224,10 @@ class PairwisePlacer:
             result.after_swaps_score_mm = result.initial_score_mm
             result.final_score_mm = result.initial_score_mm
             result.final_mst_mm = result.initial_mst_mm
+            result.after_swaps_euclid_mm = result.initial_euclid_mm
+            result.after_swaps_manh_mm = result.initial_manh_mm
+            result.final_euclid_mm = result.initial_euclid_mm
+            result.final_manh_mm = result.initial_manh_mm
             result.final_origins = [
                 (float(x), float(y)) for x, y in self.origin
             ]
@@ -1213,6 +1238,7 @@ class PairwisePlacer:
             self._report("Готово", 1.0)
             return result
 
+        swaps_started = time.perf_counter()
         if self.variant in ("matrix_classic", "matrix_extended"):
             swaps, moves = self._run_matrix(
                 extended=self.variant == "matrix_extended"
@@ -1221,15 +1247,22 @@ class PairwisePlacer:
             swaps, moves = self._run_ordered(
                 extended=self.variant == "ordered_extended"
             )
+        result.swaps_time_sec = time.perf_counter() - swaps_started
         result.iterations = len(self.score_history) - 1
         result.swaps_applied = swaps
         result.moves_applied = moves
         result.after_swaps_score_mm = self.score_history[-1]
+        result.after_swaps_euclid_mm = self._mst_score("euclidean")
+        result.after_swaps_manh_mm = self._mst_score("manhattan")
 
+        local_started = time.perf_counter()
         local_applied = self._local_optimization()
+        result.local_opt_time_sec = time.perf_counter() - local_started
         result.local_opt_applied = local_applied
         result.final_score_mm = self._score()
         result.final_mst_mm = self._mst_score()
+        result.final_euclid_mm = self._mst_score("euclidean")
+        result.final_manh_mm = self._mst_score("manhattan")
         result.final_origins = [
             (float(x), float(y)) for x, y in self.origin
         ]

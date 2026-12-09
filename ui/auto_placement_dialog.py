@@ -1,8 +1,6 @@
 """Диалог настроек алгоритма авторазмещения."""
 from __future__ import annotations
 
-import os
-
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -133,14 +131,14 @@ class AutoPlacementSettingsDialog(QDialog):
         form.addRow("Лимит кандидатных позиций:", self.max_grid_spin)
 
         self.workers_spin = QSpinBox()
-        self.workers_spin.setRange(1, max(1, os.cpu_count() or 1))
+        self.workers_spin.setRange(1, 12)
         self.workers_spin.setSingleStep(1)
-        self.workers_spin.setValue(min(4, max(1, os.cpu_count() or 1)))
+        self.workers_spin.setValue(4)
         self.workers_spin.setToolTip(
             "Потоки могут использоваться при расчёте J, фильтрации Rₖ "
-            "и оценке F. Максимальное количество равно числу логических "
-            "ядер ЭВМ. Для маленьких наборов часть расчётов выполняется "
-            "последовательно, чтобы избежать накладных расходов."
+            "и оценке F. Допустимый диапазон — от 1 до 12. Для маленьких "
+            "наборов часть расчётов выполняется последовательно, чтобы "
+            "избежать накладных расходов."
         )
         form.addRow("Количество потоков:", self.workers_spin)
 

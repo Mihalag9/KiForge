@@ -53,6 +53,9 @@ _MST_CHUNK_ELEMS = 250_000
 # Меньшие задачи остаются последовательными из-за накладных расходов пула.
 _MST_PARALLEL_WORK_THRESHOLD = 800_000
 
+# Верхняя граница числа рабочих потоков (диалоги предлагают 1–12).
+_MAX_WORKERS_LIMIT = 12
+
 
 @dataclass
 class PlacementResult:
@@ -176,11 +179,12 @@ class AutoPlacer:
             )
         if max_workers is None:
             max_workers = min(4, max(1, os.cpu_count() or 1))
-        cpu_limit = max(1, os.cpu_count() or 1)
-        if not 1 <= int(max_workers) <= cpu_limit:
+        if not 1 <= int(max_workers) <= _MAX_WORKERS_LIMIT:
             raise ValueError(
                 "max_workers должен быть в диапазоне от 1 до "
-                f"{cpu_limit} (число логических ядер машины)"
+                f"{_MAX_WORKERS_LIMIT} (потоки могут превышать число "
+                "логических ядер, но на маленьких платах это только "
+                "замедляет расчёт)"
             )
         if int(chain_lambda) < -1:
             raise ValueError("chain_lambda должен быть не меньше -1")

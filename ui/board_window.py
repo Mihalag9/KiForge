@@ -25,6 +25,7 @@ from ui.board_canvas import BoardView
 from ui.canvas import DEFAULT_LAYER_COLOR, LAYER_COLORS
 from ui.layers_panel import LayersPanel
 from ui.pairwise_placement_dialog import PairwisePlacementSettingsDialog
+from ui.placement_stats_dialog import PlacementStatsDialog
 
 BOARD_LAYERS: list[tuple[str, str]] = [
     (name, LAYER_COLORS.get(name, DEFAULT_LAYER_COLOR))
@@ -136,6 +137,14 @@ class BoardWindow(QMainWindow):
         )
         self.act_pairwise_place.triggered.connect(self.pairwise_place)
         menu.addAction(self.act_pairwise_place)
+
+        # Статистика размещения: батч-эксперименты и таблицы отчёта
+        # (по формату лаб. работы №6); плата не изменяется.
+        self.act_placement_stats = QAction(
+            "Статистика размещения (таблицы отчёта)…", self
+        )
+        self.act_placement_stats.triggered.connect(self.placement_stats)
+        menu.addAction(self.act_placement_stats)
 
     def open_file(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -556,6 +565,27 @@ class BoardWindow(QMainWindow):
             traceback.print_exc()
         finally:
             self.unsetCursor()
+
+    def placement_stats(self):
+        """Статистика размещения: таблицы отчёта и экспорт CSV/Markdown."""
+        if self.board is None:
+            QMessageBox.warning(
+                self,
+                "Статистика размещения",
+                "Сначала откройте плату (.brd файл).",
+            )
+            return
+
+        if not self.board.modules:
+            QMessageBox.warning(
+                self,
+                "Статистика размещения",
+                "На плате нет компонентов для размещения.",
+            )
+            return
+
+        dialog = PlacementStatsDialog(self.board, self)
+        dialog.exec()
 
     def undo(self):
         """Отменить последнее авторазмещение."""
