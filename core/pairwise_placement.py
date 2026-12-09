@@ -7,7 +7,7 @@
 
 1. ``matrix_classic``  — матричный классический: групповой (батчевый) обмен
    независимых неконфликтующих пар геометрических центров корпусов за одну
-   итерацию. Кандидаты отбираются по матрице выигрышей ΔL_ij без перемещения
+   итерацию. Кандидаты отбираются по приращениям ΔL без перемещения
    элементов в пустые узлы сетки; на одной итерации применяется максимальный
    набор непересекающихся пар.
 2. ``matrix_extended`` — матричный обновлённый: на каждой итерации
@@ -22,27 +22,22 @@
    дополнительно рассматривается перенос в свободные узлы дискретной сетки
    с шагом C.
 
-Критерий оптимизации — суммарная взвешенная длина связей между
-геометрическими центрами корпусов (3.5.3):
+Критерий оптимизации — суммарная длина минимальных связывающих деревьев
+(MST) цепей по геометрическим центрам корпусов; метрика расстояний d
+(евклидова или манхэттенская) задаёт и метрику MST. Приращение любого
+хода (обмен пары, перенос в свободный узел, микросмещение при доводке)
+считается как изменение этой длины:
 
-    L = 1/2 · ΣΣ r_ij · d_ij,
+    ΔL = Σ_цепей (MST_после − MST_до),
 
-где r_ij — матрица связности (3.3.2, та же формула, что в ``AutoPlacer``),
-d_ij — расстояние между центрами корпусов (евклидова или манхэттенская
-метрика). Приращение при обмене пары (3.5.6 / 3.5.8):
+где в сумму входят все цепи, содержащие хотя бы один из перемещаемых
+корпусов. Отрицательное ΔL — ход уменьшает суммарную длину связей.
+Решения принимаются ровно по тому же критерию, который попадает в
+таблицы отчёта, поэтому ни этап парных перестановок, ни этап локальной
+оптимизации не могут ухудшить исходное размещение.
 
-    ΔL_ij = 2·r_ij·d_ij + q_ij,   q_ij = (p_ij − p_ii) + (p_ji − p_jj),
-    P = R×D,  p_ij = Σ_k r_ik · d_jk,
-
-т.е. p_ij — длина связей корпуса t_i, измеренная от узла j. Приращение при
-переносе корпуса i в свободный узел f:
-
-    ΔL_(i→f) = p_(i→f) − p_ii = Σ_k r_ik · (d_fk − d_ik).
-
-Формулы проверены на контрольном примере учебника (РАЗДЕЛ 3.5): для
-начального размещения с L = 33 матрица ΔL даёт пары (3,4): −11, (3,6): −2,
-(5,6): −7; после перестановки (3,4) L = 22. См.
-``tests/test_pairwise_placement.py`` (золотой тест).
+Реализация ΔL — чистые функции ``swap_delta_mst`` и ``move_delta_mst``
+(векторизованный алгоритм Прима), тесты — ``tests/test_pairwise_mst.py``.
 
 Директивный элемент (ТЗ: способ фиксации неподвижного компонента) —
 ``none`` / ``largest`` (по площади bbox) / ``most_connected`` (по сумме
@@ -50,7 +45,8 @@ d_ij — расстояние между центрами корпусов (ев
 
 Локальная оптимизация (доводка) выполняется после завершения перестановок:
 микросмещения центров на d ∈ {C, C/2, C/4} по четырём направлениям;
-принимаются только улучшающие и геометрически допустимые смещения.
+принимаются только улучшающие (по выбранному критерию ΔL) и геометрически
+допустимые смещения.
 
 Многопоточность: от 1 до 12 потоков (базовые сценарии ТЗ — 1, 2 и 4).
 Параллелятся только чистые пакетные
@@ -132,52 +128,92 @@ _MAX_GRID_REFINEMENTS = 8
 
 
 # ----------------------------------------------------------------------
-# Чистые функции критерия (экспортируются для тестов и documentation)
+# Чистые функции критерия (экспортируются для тестов и документации)
 # ----------------------------------------------------------------------
-def pair_swap_delta_matrix(R: np.ndarray, D: np.ndarray) -> np.ndarray:
-    """Матрица приращений ΔL_ij для всевозможных парных обменов (3.5.8).
-
-    R — симметричная матрица связности (n×n), D — симметричная матрица
-    расстояний между текущими центрами корпусов (n×n). Возвращается матрица
-    (n×n): ΔL_ij = 2·r_ij·d_ij + q_ij, где q_ij = (p_ij − p_ii) + (p_ji − p_jj),
-    P = R×D. Отрицательное значение — обмен уменьшает суммарную длину связей.
-    Диагональ заполнена нулями.
-    """
-    R = np.asarray(R, dtype=np.float64)
-    D = np.asarray(D, dtype=np.float64)
-    p_diag = np.diag(R @ D)                       # p_ii = Σ_k r_ik d_ik
-    q = R @ D + (R @ D).T - p_diag[:, None] - p_diag[None, :]
-    delta = 2.0 * R * D + q
-    np.fill_diagonal(delta, 0.0)
-    return delta
-
-
-def pair_move_delta(
-    R_row: np.ndarray,
-    center_from: np.ndarray,
-    centers_all: np.ndarray,
-    centers_to: np.ndarray,
+def swap_delta_mst(
+    centers: np.ndarray,
+    net_members,
+    module_nets,
+    pairs: np.ndarray,
     metric: DistanceMetric = "euclidean",
 ) -> np.ndarray:
-    """Приращение ΔL при переносе одного корпуса в набор позиций.
+    """ΔL обменов пар (m, 2) по сумме MST затронутых цепей.
 
-    R_row — строка матрицы связности переносимого корпуса (n,);
-    center_from — текущий центр переносимого корпуса (2,);
-    centers_all — центры всех корпусов (n,2) в текущем состоянии;
-    centers_to — позиции-кандидаты (m,2). Возвращает (m,) значений
-    ΔL_(i→f) = Σ_k r_ik·(d_fk − d_ik); отрицательное значение — перенос
-    уменьшает суммарную длину связей.
+    Затронутыми для пары (i, j) считаются все цепи, в которых участвует
+    хотя бы один из обмениваемых корпусов. Возвращается (m,) значений
+    ΔL = Σ_цепей (MST_после − MST_до); отрицательное значение — обмен
+    уменьшает суммарную длину MST затронутых цепей.
+
+    net_members — список массивов индексов корпусов каждой цепи (только
+    цепи с двумя и более корпусами); module_nets — список списков
+    индексов цепей для каждого корпуса (в сквозной индексации цепей).
+    Цепь, содержащая оба корпуса, учитывается один раз и оценивается
+    при одновременной перестановке обоих.
     """
-    r_row = np.asarray(R_row, dtype=np.float64)
-    src = np.asarray(centers_all, dtype=np.float64).reshape(-1, 2)
-    dst = np.asarray(centers_to, dtype=np.float64).reshape(-1, 2)
-    origin_point = np.asarray(center_from, dtype=np.float64).reshape(1, 2)
-    if len(dst) == 0:
-        return np.zeros(0, dtype=np.float64)
+    centers = np.asarray(centers, dtype=np.float64).reshape(-1, 2)
+    pairs = np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
+    total = np.zeros(len(pairs), dtype=np.float64)
+    before = np.zeros(len(pairs), dtype=np.float64)
+    if not len(pairs):
+        return total
 
-    d_to = _distance_matrix(dst, src, metric)            # (m, n)
-    d_self = _distance_matrix(origin_point, src, metric)[0]   # (n,)
-    return (d_to - d_self) @ r_row
+    affected: dict[int, list[int]] = {}
+    for t, (i, j) in enumerate(pairs):
+        for c in set(module_nets[int(i)]) | set(module_nets[int(j)]):
+            affected.setdefault(int(c), []).append(t)
+
+    for c in sorted(affected):
+        members = [int(m) for m in net_members[c]]
+        base = centers[members]                        # (k, 2)
+        rows = affected[c]
+        before[rows] += AutoPlacer._mst_length(base, metric)
+        batch = np.repeat(base[None, :, :], len(rows), axis=0)
+        for row, t in enumerate(rows):
+            i, j = int(pairs[t, 0]), int(pairs[t, 1])
+            for pos_m, member in enumerate(members):
+                if member == i:
+                    batch[row, pos_m] = centers[j]
+                elif member == j:
+                    batch[row, pos_m] = centers[i]
+        total[rows] += AutoPlacer._mst_length_batch(batch, metric)
+    return total - before
+
+
+def move_delta_mst(
+    centers: np.ndarray,
+    net_members,
+    module_nets,
+    idx: int,
+    positions: np.ndarray,
+    metric: DistanceMetric = "euclidean",
+) -> np.ndarray:
+    """ΔL переносов корпуса idx в набор позиций по сумме MST его цепей.
+
+    Возвращается (m,) значений ΔL_(idx→f) = Σ_цепей(idx)
+    (MST_после − MST_до); отрицательное значение — перенос уменьшает
+    суммарную длину MST затронутых цепей.
+    """
+    centers = np.asarray(centers, dtype=np.float64).reshape(-1, 2)
+    positions = np.asarray(positions, dtype=np.float64).reshape(-1, 2)
+    deltas = np.zeros(len(positions), dtype=np.float64)
+    if not len(positions):
+        return deltas
+    idx = int(idx)
+    for c in sorted(set(module_nets[idx])):
+        members = [int(m) for m in net_members[c]]
+        if idx not in members:
+            continue
+        base = centers[members]                        # (k, 2)
+        fixed = np.array(
+            [p for m, p in zip(members, base) if m != idx],
+            dtype=np.float64,
+        ).reshape(-1, 2)
+        before_c = AutoPlacer._mst_length(base, metric)
+        after = AutoPlacer._mst_length_one_moving_batch(
+            fixed, positions, metric
+        )
+        deltas += after - before_c
+    return deltas
 
 
 def _distance_matrix(
@@ -431,6 +467,11 @@ class PairwisePlacer:
         self.R = np.zeros((self.n, self.n), dtype=np.float64)
         self.nets_per_module: list[set[int]] = [set() for _ in range(self.n)]
         self.net_modules: dict[int, list[int]] = {}
+        # Компактные структуры цепей для MST-критерия (заполняются в
+        # _build_connectivity_matrix): члены каждой цепи (ρ ≥ 2) и список
+        # цепей каждого корпуса в сквозной индексации 0..M-1.
+        self._net_members: list[np.ndarray] = []
+        self._module_nets: list[list[int]] = []
         self.offset = np.zeros((self.n, 2), dtype=np.float64)
         self.half = np.zeros((self.n, 2), dtype=np.float64)
         self.area = np.zeros(self.n, dtype=np.float64)
@@ -507,6 +548,23 @@ class PairwisePlacer:
         self.net_modules = {
             net: mods for net, mods in net_to_modules.items() if len(mods) >= 2
         }
+
+        # Компактная индексация цепей для MST-критерия: 0..M-1, только
+        # цепи с двумя и более корпусами (у одиночных MST = 0 всегда).
+        nets_sorted = sorted(self.net_modules)
+        net_index = {net: c for c, net in enumerate(nets_sorted)}
+        self._net_members = [
+            np.array(sorted(self.net_modules[net]), dtype=np.int64)
+            for net in nets_sorted
+        ]
+        self._module_nets = [
+            [
+                net_index[net]
+                for net in sorted(self.nets_per_module[i])
+                if net in net_index
+            ]
+            for i in range(self.n)
+        ]
 
         pad_counts = [c for c in net_pad_count.values() if c > 0]
         average_pads = (
@@ -778,17 +836,18 @@ class PairwisePlacer:
         return bool(self._positions_ok(idx, np.asarray(position)[None, :])[0])
 
     # ------------------------------------------------------------------
-    # Критерий L и сопоставимая MST-метрика
+    # Критерий и MST-метрика
     # ------------------------------------------------------------------
-    def _d_matrix(self) -> np.ndarray:
-        """Матрица расстояний между текущими центрами корпусов (n×n)."""
-        return _distance_matrix(self.center, self.center, self.metric)
-
     def _score(self) -> float:
-        """Текущее значение критерия L = ½·ΣΣ r_ij·d_ij (3.5.3)."""
+        """Текущее значение критерия оптимизации.
+
+        Суммарная длина MST цепей в рабочей метрике — тот же критерий,
+        по которому принимаются решения и который попадает в таблицы
+        отчёта.
+        """
         if self.n < 2:
             return 0.0
-        return 0.5 * float((self.R * self._d_matrix()).sum())
+        return self._mst_score(self.metric)
 
     def _mst_score(self, metric: DistanceMetric = "euclidean") -> float:
         """Сопоставимая метрика: сумма MST цепей по центрам корпусов.
@@ -809,26 +868,6 @@ class PairwisePlacer:
     # ------------------------------------------------------------------
     # Приращения
     # ------------------------------------------------------------------
-    def _swap_deltas_for_pairs(
-        self, pairs: np.ndarray, D: np.ndarray
-    ) -> np.ndarray:
-        """ΔL_ij для списка пар (m,2) — формула (3.5.6/3.5.8).
-
-        ΔL_ij = 2·r_ij·d_ij + Σ_k (r_ik − r_jk)(d_jk − d_ik): слагаемые
-        суммы при k = i и k = j дают −2·r_ij·d_ij и в точности компенсируют
-        первое слагаемое, поэтому итог эквивалентен Σ_{k≠i,j} (...) и
-        формуле через матрицу P. Эквивалентность проверена золотым тестом
-        по контрольному примеру учебника (ΔL_34 = −11, ΔL_56 = −7).
-        """
-        if not len(pairs):
-            return np.zeros(0, dtype=np.float64)
-        i = pairs[:, 0].astype(int)
-        j = pairs[:, 1].astype(int)
-        diff_r = self.R[i] - self.R[j]                   # (m, n)
-        diff_d = D[j] - D[i]                             # (m, n)
-        edge = 2.0 * self.R[i, j] * D[i, j]
-        return edge + (diff_r * diff_d).sum(axis=1)
-
     def _free_node_positions(self) -> np.ndarray:
         """Координаты свободных узлов сетки (m,2)."""
         free_indices = np.flatnonzero(self.free_mask)
@@ -839,36 +878,52 @@ class PairwisePlacer:
     def _free_node_indices(self) -> np.ndarray:
         return np.flatnonzero(self.free_mask)
 
-    def _move_deltas_for_module(
+    def _free_node_order_for_module(
+        self, idx: int, free_positions: np.ndarray
+    ) -> np.ndarray:
+        """Свободные узлы, рассматриваемые для корпуса idx.
+
+        Не более ``max_free_candidates`` ближайших к корпусу узлов
+        (0 — без ограничения); порядок детерминированный.
+        """
+        total = len(free_positions)
+        cap = self.max_free_candidates
+        if cap and total > cap:
+            dist = _distance_matrix(
+                free_positions, self.center[idx][None, :], self.metric
+            )[:, 0]
+            return np.argsort(dist, kind="stable")[:cap]
+        return np.arange(total)
+
+    def _swap_mst_deltas_for_pairs(self, pairs: np.ndarray) -> np.ndarray:
+        """ΔL обменов пар по сумме MST затронутых цепей."""
+        return swap_delta_mst(
+            self.center,
+            self._net_members,
+            self._module_nets,
+            pairs,
+            self.metric,
+        )
+
+    def _move_mst_deltas_for_module(
         self, idx: int, positions: np.ndarray
     ) -> np.ndarray:
-        """ΔL_(idx→f) для блока позиций (параллельно по блокам узлов)."""
+        """ΔL переносов корпуса idx по сумме MST его цепей."""
+        positions = np.asarray(positions, dtype=np.float64)
         if not len(positions):
             return np.zeros(0, dtype=np.float64)
         pieces = self._map_chunks(
-            lambda block: pair_move_delta(
-                self.R[idx], self.center[idx], self.center, block,
+            lambda block: move_delta_mst(
+                self.center,
+                self._net_members,
+                self._module_nets,
+                idx,
+                block,
                 self.metric,
             ),
-            list(np.asarray(positions, dtype=np.float64)),
+            list(positions),
         )
         return np.concatenate(pieces)
-
-    def _move_delta_matrix_block(
-        self, block: np.ndarray, p_diag: np.ndarray
-    ) -> np.ndarray:
-        """Матрица ΔL переносов (n, m) для блока из m позиций.
-
-        Строки — подвижные корпуса, столбцы — позиции блока;
-        ΔL_(i→f) = Σ_k r_ik·d_fk − p_ii. Блоки обрабатываются параллельно.
-        """
-        movable = [i for i in range(self.n) if not self.fixed[i]]
-        if not movable or not len(block):
-            return np.zeros((len(movable), len(block)), dtype=np.float64)
-        movable_arr = np.array(movable, dtype=np.int64)
-        d = _distance_matrix(block, self.center, self.metric)   # (m, n)
-        weighted = (d @ self.R[:, movable_arr]).T               # (n_mov, m)
-        return weighted - p_diag[movable_arr][:, None]
 
     # ------------------------------------------------------------------
     # Применение действий
@@ -917,62 +972,46 @@ class PairwisePlacer:
         moves = 0
 
         for iteration in range(self.max_iterations):
-            D = self._d_matrix()
-            # Матрица выигрышей ΔL_ij (3.5.8) — учебник, Пункт 4.
-            delta = pair_swap_delta_matrix(self.R, D)
-            delta[self.fixed, :] = np.inf
-            delta[:, self.fixed] = np.inf
-
             candidates: list[tuple[float, int, int, int]] = []
+
+            # ΔL обменов по сумме MST затронутых цепей: пары с
+            # директивным корпусом исключаются маской; отрицательное
+            # значение — выигрыш.
             rows, cols = np.triu_indices(self.n, k=1)
-            values = delta[rows, cols]
+            open_pair = ~(self.fixed[rows] | self.fixed[cols])
+            pairs = np.stack(
+                (rows[open_pair], cols[open_pair]), axis=1
+            )
+            values = self._swap_mst_deltas_for_pairs(pairs)
             for k in np.flatnonzero(values < -_EPS_MM):
                 candidates.append(
-                    (float(values[k]), 0, int(rows[k]), int(cols[k]))
+                    (float(values[k]), 0,
+                     int(pairs[k, 0]), int(pairs[k, 1]))
                 )
 
             if extended:
                 free_positions = self._free_node_positions()
                 if len(free_positions):
                     free_indices = self._free_node_indices()
-                    p_diag = np.diag(self.R @ D)          # p_ii
-                    deltas = np.concatenate(
-                        self._map_chunks(
-                            lambda block: self._move_delta_matrix_block(
-                                block, p_diag
-                            ),
-                            list(free_positions),
-                        ),
-                        axis=1,
-                    )                                     # (n, m_free)
                     movable_indices = [
                         i for i in range(self.n) if not self.fixed[i]
                     ]
-                    for col, idx in enumerate(movable_indices):
-                        column = deltas[col]
-                        if self.max_free_candidates and len(column) > (
-                            self.max_free_candidates
-                        ):
-                            dist_to_module = _distance_matrix(
-                                free_positions,
-                                self.center[idx][None, :],
-                                self.metric,
-                            )[:, 0]
-                            order = sorted(
-                                range(len(column)),
-                                key=lambda k: (
-                                    float(dist_to_module[k]),
-                                    k,
-                                ),
-                            )[: self.max_free_candidates]
-                        else:
-                            order = range(len(column))
-                        for k in order:
-                            if column[k] < -_EPS_MM:
-                                candidates.append(
-                                    (float(column[k]), 1, idx,
-                                     int(free_indices[k]))
-                                )
+                    # ΔL переносов по сумме MST цепей корпуса
+                    # (не более max_free_candidates ближайших узлов).
+                    for idx in movable_indices:
+                        order = self._free_node_order_for_module(
+                            idx, free_positions
+                        )
+                        if not len(order):
+                            continue
+                        deltas = self._move_mst_deltas_for_module(
+                            idx, free_positions[order]
+                        )
+                        for k in np.flatnonzero(deltas < -_EPS_MM):
+                            candidates.append(
+                                (float(deltas[k]), 1, idx,
+                                 int(free_indices[order[k]]))
+                            )
 
             if not candidates:
                 break
@@ -1066,9 +1105,7 @@ class PairwisePlacer:
                     pairs = np.array(
                         [(idx, j) for j in neighbors], dtype=np.int64
                     ).reshape(-1, 2)
-                    values = self._swap_deltas_for_pairs(
-                        pairs, self._d_matrix()
-                    )
+                    values = self._swap_mst_deltas_for_pairs(pairs)
                     for k, j in enumerate(neighbors):
                         if values[k] < -_EPS_MM:
                             candidates.append(
@@ -1078,7 +1115,7 @@ class PairwisePlacer:
                 if extended:
                     free_positions = self._free_node_positions()
                     if len(free_positions):
-                        deltas = self._move_deltas_for_module(
+                        deltas = self._move_mst_deltas_for_module(
                             idx, free_positions
                         )
                         free_indices = self._free_node_indices()
@@ -1162,7 +1199,7 @@ class PairwisePlacer:
                     [base + np.array(off) for off in offsets],
                     dtype=np.float64,
                 )
-                deltas = self._move_deltas_for_module(idx, block)
+                deltas = self._move_mst_deltas_for_module(idx, block)
                 ranked = sorted(
                     range(len(offsets)),
                     key=lambda k: (float(deltas[k]), k),
