@@ -1,22 +1,3 @@
-"""Алгоритм авторазмещения корпусов на legacy-плате KiCad.
-
-Поддерживает:
-- критерии выбора следующего корпуса (3.3.1, 3.3.3, 3.3.4, 3.3.5, 3.3.6);
-- вес цепи omega_s = P_s / P_avg в матрице r_ij;
-- евклидову и манхэттенскую метрики расстояния d;
-- независимые параметры A (отступ), B (зазор) и C (шаг сетки);
-- ограничение числа кандидатных позиций;
-- многопоточную обработку J, R_k и F;
-- локальную оптимизацию посредством swap и relocate.
-
-Метрика качества — сумма длин MST между геометрическими центрами
-корпусов, подключённых к каждой цепи. Каждый корпус учитывается в цепи
-один раз независимо от числа его падов. Центр корпуса — центр локального
-геометрического bounding box. В отчёте (initial/after/total) метрика
-евклидова; целевая функция Fmin и локальная оптимизация используют
-выбранную пользователем метрику d. Число физических воздушных связей
-по-прежнему равно сумме (P_s - 1) по цепям (поле Links legacy-платы).
-"""
 from __future__ import annotations
 
 import math
@@ -41,40 +22,26 @@ AnchorPosition = Literal["center", "top_left"]
 ComponentPriority = Literal["max_connections", "max_size"]
 DistanceMetric = Literal["euclidean", "manhattan"]
 
-# Постоянные пулы потоков: создаются один раз и переиспользуются между
-# этапами и запусками — создание пула на каждый вызов дороже вычислений.
 _THREAD_POOL_CACHE: dict[int, ThreadPoolExecutor] = {}
 
-# Целевой размер чанка для матрицы расстояний candidate × fixed.
-# При переносе корпуса меняется только одна точка на каждую цепь.
 _MST_CHUNK_ELEMS = 250_000
 
-# Порог включения распараллеливания кандидатов для одной общей цепи.
-# Меньшие задачи остаются последовательными из-за накладных расходов пула.
 _MST_PARALLEL_WORK_THRESHOLD = 800_000
 
-# Верхняя граница числа рабочих потоков (диалоги предлагают 1–12).
 _MAX_WORKERS_LIMIT = 12
 
 
 @dataclass
 class PlacementResult:
-    """Итоги размещения и длины связей на разных этапах.
-
-    Все длины — сумма MST между геометрическими центрами корпусов
-    каждой цепи (один центр на корпус), евклидова метрика. Это
-    оценочная метрика размещения, а не длина медных дорожек.
-    """
-
     execution_time_sec: float
     component_count: int
     placed_count: int
-    connection_count: int               # воздушные связи (Links)
-    total_connection_length_mm: float   # после локальной оптимизации
+    connection_count: int
+    total_connection_length_mm: float
     placement_order: list[str]
     anchor_name: str = ""
     failed_to_place: list[str] = field(default_factory=list)
-    connection_pairs_count: int = 0     # пар корпусов с общими цепями
+    connection_pairs_count: int = 0
     initial_connection_length_mm: float = 0.0
     after_placement_connection_length_mm: float = 0.0
     recovery_used: bool = False
@@ -82,12 +49,10 @@ class PlacementResult:
 
     @property
     def after_local_optimization_connection_length_mm(self) -> float:
-        """Длина связей после локальной оптимизации."""
         return self.total_connection_length_mm
 
     @property
     def placement_reduction_mm(self) -> float:
-        """Сокращение длины связей от исходного состояния до размещения."""
         return (
             self.initial_connection_length_mm
             - self.after_placement_connection_length_mm
@@ -102,7 +67,6 @@ class PlacementResult:
 
     @property
     def local_optimization_reduction_mm(self) -> float:
-        """Сокращение длины связей за счёт локальной оптимизации."""
         return (
             self.after_placement_connection_length_mm
             - self.after_local_optimization_connection_length_mm
@@ -115,9 +79,6 @@ class PlacementResult:
             return 0.0
         return self.local_optimization_reduction_mm / before * 100.0
 
-    # ----------------------------------------------------------------
-    # Устаревшие псевдонимы прежней версии API (значения те же).
-    # ----------------------------------------------------------------
     @property
     def total_weighted_connection_length_mm(self) -> float:
         return self.total_connection_length_mm
@@ -136,13 +97,10 @@ class PlacementResult:
 
     @property
     def total_wire_length_mm(self) -> float:
-        """Устаревший псевдоним; значение не является длиной дорожек."""
         return self.total_connection_length_mm
 
 
 class AutoPlacer:
-    """Последовательное размещение корпусов с локальным улучшением."""
-
     def __init__(
         self,
         board: Board,
@@ -199,9 +157,6 @@ class AutoPlacer:
         if not math.isfinite(float(min_center_dist_mm)) or min_center_dist_mm < 0:
             raise ValueError("min_center_dist_mm должен быть неотрицательным числом")
 
-        # Обратная совместимость со старым API: padding_mm раньше применялся
-        # к внешним границам каждого корпуса. Теперь его эквивалентом являются
-        # отступ A и удвоенный межкорпусный зазор B.
         if padding_mm is not None:
             if not math.isfinite(float(padding_mm)) or padding_mm < 0:
                 raise ValueError("padding_mm должен быть неотрицательным числом")
@@ -212,9 +167,9 @@ class AutoPlacer:
         self.modules = board.modules
         self.n = len(self.modules)
 
-        self.grid_step = float(grid_step_mm)       # C
-        self.board_margin = float(board_margin_mm)  # A
-        self.min_clearance = float(min_clearance_mm)  # B
+        self.grid_step = float(grid_step_mm)
+        self.board_margin = float(board_margin_mm)
+        self.min_clearance = float(min_clearance_mm)
         self.max_grid_positions = int(max_grid_positions)
         self.anchor = anchor
         self.criteria = criteria
@@ -245,8 +200,6 @@ class AutoPlacer:
         ] = [None] * self.n
         self._bbox_computed: list[bool] = [False] * self.n
 
-        # Геометрия цепей. Пады сохраняются для физического количества
-        # воздушных связей, центры корпусов — для целевой функции MST.
         self.net_pad_offsets: dict[
             int, list[tuple[int, tuple[float, float]]]
         ] = {}
@@ -256,19 +209,7 @@ class AutoPlacer:
         self._center_offsets: list[tuple[float, float] | None] = [None] * self.n
         self.airwire_count: int = 0
 
-    # ------------------------------------------------------------------
-    # Геометрия цепей и метрика длины воздушных связей (MST по падам)
-    # ------------------------------------------------------------------
     def _build_net_geometry(self) -> None:
-        """Собрать геометрию падов и центров корпусов для каждой цепи.
-
-        net_pad_offsets содержит все пады и используется для сохранения
-        прежнего физического счётчика воздушных связей.
-
-        net_component_offsets содержит по одной точке на корпус в каждой
-        цепи. Точка — центр локального bounding box корпуса относительно
-        origin, поэтому при перемещении меняются только координаты origin.
-        """
         self.net_pad_offsets = {}
         self.net_component_offsets = {}
 
@@ -299,11 +240,6 @@ class AutoPlacer:
         self.airwire_count = self._calculate_connection_count()
 
     def _module_center_offset(self, idx: int) -> tuple[float, float]:
-        """Центр bbox корпуса относительно origin с учётом поворота.
-
-        _local_bbox учитывает контурную графику и габариты падов. Центр
-        кэшируется, так как локальная геометрия не меняется при переносе.
-        """
         cached = self._center_offsets[idx]
         if cached is not None:
             return cached
@@ -324,7 +260,6 @@ class AutoPlacer:
     def _net_component_points(
         self, net: int, exclude_idx: int | None = None
     ) -> list[tuple[float, float]]:
-        """Абсолютные центры корпусов, подключённых к цепи net."""
         points: list[tuple[float, float]] = []
         for module_idx, (dx, dy) in self.net_component_offsets.get(net, ()):
             if module_idx == exclude_idx:
@@ -336,7 +271,6 @@ class AutoPlacer:
     def _net_pad_points(
         self, net: int, exclude_idx: int | None = None
     ) -> list[tuple[float, float]]:
-        """Абсолютные точки падов цепи (все корпуса, кроме exclude_idx)."""
         points: list[tuple[float, float]] = []
         for module_idx, (dx, dy) in self.net_pad_offsets.get(net, ()):
             if module_idx == exclude_idx:
@@ -346,7 +280,6 @@ class AutoPlacer:
         return points
 
     def _module_net_offsets(self, idx: int, net: int) -> np.ndarray:
-        """Смещения падов корпуса idx на цепи net (массив (k, 2))."""
         offsets = [
             off for module_idx, off in self.net_pad_offsets.get(net, ())
             if module_idx == idx
@@ -357,7 +290,6 @@ class AutoPlacer:
     def _mst_length(
         points, metric: DistanceMetric = "euclidean"
     ) -> float:
-        """Длина минимального связывающего дерева точек (Прим, O(k^2))."""
         k = len(points)
         if k < 2:
             return 0.0
@@ -391,13 +323,6 @@ class AutoPlacer:
     def _mst_length_batch(
         points_batch: np.ndarray, metric: DistanceMetric = "euclidean"
     ) -> np.ndarray:
-        """MST-длина для батча наборов точек (n, k, 2) -> (n,).
-
-        Векторизованный алгоритм Прима: шаги дерева выполняются сразу
-        для всех наборов батча. Для k = 2 и k = 3 используются точные
-        быстрые формулы без итераций (MST двух точек — одно расстояние;
-        MST трёх точек — сумма двух меньших из трёх рёбер).
-        """
         batch = np.asarray(points_batch, dtype=np.float64)
         n_sets, k, _ = batch.shape
         if k < 2:
@@ -425,8 +350,6 @@ class AutoPlacer:
             dist = dx
             dist += dy
         else:
-            # гипотенуза прямо в буфер dx — без промежуточного
-            # массива (n, k, k, 2); значения идентичны прежним
             np.hypot(dx, dy, out=dx)
             dist = dx
 
@@ -449,12 +372,6 @@ class AutoPlacer:
         moving_points: np.ndarray,
         metric: DistanceMetric = "euclidean",
     ) -> np.ndarray:
-        """Точный MST для фиксированных точек и одной движущейся точки.
-
-        Матрица fixed × fixed строится один раз для всего набора кандидатов.
-        Для каждого кандидата дополнительно вычисляются только расстояния
-        до неподвижных точек. Сложность памяти O(m² + n·m), а не O(n·m²).
-        """
         fixed = np.asarray(fixed_points, dtype=np.float64).reshape(-1, 2)
         moving = np.asarray(moving_points, dtype=np.float64).reshape(-1, 2)
         fixed_count = len(fixed)
@@ -493,9 +410,6 @@ class AutoPlacer:
         min_dist[:, fixed_count] = moving_dx[:, 0]
         total = np.zeros(candidate_count, dtype=np.float64)
 
-        # В дереве уже есть одна фиксированная вершина. Осталось добавить
-        # fixed_count вершин: остальные fixed_count - 1 фиксированных
-        # точек и одну движущуюся.
         for _ in range(fixed_count):
             masked = np.where(visited, np.inf, min_dist)
             nearest = np.argmin(masked, axis=1)
@@ -505,8 +419,6 @@ class AutoPlacer:
             chose_moving = nearest == fixed_count
             fixed_index = np.minimum(nearest, fixed_count - 1)
 
-            # Обновляем расстояния до всех фиксированных точек от вершины,
-            # которая только что вошла в дерево.
             to_fixed = np.where(
                 chose_moving[:, None],
                 moving_dx,
@@ -516,8 +428,6 @@ class AutoPlacer:
                 min_dist[:, :fixed_count], to_fixed
             )
 
-            # Обновляем расстояние до движущейся точки. После её выбора
-            # соответствующая вершина уже посещена и больше не выбирается.
             to_moving = moving_dx[rows, fixed_index]
             to_moving = np.where(chose_moving, 0.0, to_moving)
             min_dist[:, fixed_count] = np.minimum(
@@ -529,7 +439,6 @@ class AutoPlacer:
     def _nets_mst_sum(
         self, nets, metric: DistanceMetric | None = None
     ) -> float:
-        """Суммарная длина MST указанных цепей при текущих позициях."""
         metric = metric or self.distance_metric
         total = 0.0
         for net in nets:
@@ -544,13 +453,6 @@ class AutoPlacer:
         candidates: np.ndarray,
         metric: DistanceMetric | None = None,
     ) -> np.ndarray:
-        """Значения F для кандидатных позиций по центрам корпусов.
-
-        Для каждой цепи к центрам остальных подключённых корпусов
-        добавляется один центр перемещаемого корпуса. Корпус учитывается
-        один раз вне зависимости от количества его падов на этой цепи.
-        Цепи без других корпусов не влияют на оценку кандидата.
-        """
         candidates = np.asarray(candidates, dtype=np.float64)
         values = np.zeros(len(candidates), dtype=np.float64)
         if not len(candidates):
@@ -572,7 +474,6 @@ class AutoPlacer:
         if not net_tasks:
             return values
 
-        # Основной параллельный путь: независимые цепи.
         if self.max_workers > 1 and len(net_tasks) >= 2 and len(candidates) >= 512:
             pool = self._shared_pool()
             vectors = list(pool.map(
@@ -586,8 +487,6 @@ class AutoPlacer:
                 values += vector
             return values
 
-        # Для одной цепи делим большой набор кандидатов между потоками.
-        # Для небольших задач накладные расходы пула выше выигрыша.
         if self.max_workers > 1 and len(net_tasks) == 1:
             offsets, fixed = net_tasks[0]
             estimated_work = len(candidates) * len(fixed) * len(fixed)
@@ -619,7 +518,6 @@ class AutoPlacer:
         fixed: np.ndarray,
         metric: DistanceMetric,
     ) -> np.ndarray:
-        """MST-вектор центров корпусов одной цепи по кандидатам."""
         m = len(fixed)
         result = np.empty(len(candidates), dtype=np.float64)
         chunk_size = max(1, int(_MST_CHUNK_ELEMS // max(1, m)))
@@ -636,19 +534,12 @@ class AutoPlacer:
         return result
 
     def _net_mst_vector_task(self, args) -> np.ndarray:
-        """Обёртка для параллельного расчёта MST-вектора одной цепи."""
         offsets, fixed, candidates, metric = args
         return self._net_mst_vector(candidates, offsets, fixed, metric)
 
     def _calculate_total_connection_length(
         self, metric: DistanceMetric | None = None
     ) -> float:
-        """Суммарная длина MST всех цепей по центрам корпусов.
-
-        Для каждой цепи берётся один геометрический центр каждого корпуса,
-        имеющего хотя бы один пад этой цепи. Отчётная метрика всегда
-        евклидова (metric=None); целевая функция использует выбранную метрику.
-        """
         if self.n < 2:
             return 0.0
         metric = metric or "euclidean"
@@ -659,20 +550,7 @@ class AutoPlacer:
                 total += self._mst_length(points, metric)
         return total
 
-    # ------------------------------------------------------------------
-    # Матрица связности R — формула (3.3.2)
-    # ------------------------------------------------------------------
     def _build_connectivity_matrix(self) -> None:
-        """Построить симметричную матрицу r_ij.
-
-        rho_s — количество различных корпусов, подключённых к цепи s.
-        P_s — количество падов цепи s на плате.
-        omega_s = P_s / P_avg, где P_avg — среднее P_s по непустым цепям.
-        Вклад цепи: ((rho_s + lambda) / rho_s) * omega_s.
-
-        Один корпус учитывается в rho_s один раз, даже если к цепи подключено
-        несколько его падов. При этом все эти пады учитываются в P_s.
-        """
         net_to_modules: dict[int, list[int]] = {}
         net_pad_count: dict[int, int] = {}
         self.nets_per_module = []
@@ -713,9 +591,6 @@ class AutoPlacer:
                     self.C[i, j] += chain_weight
                     self.C[j, i] += chain_weight
 
-    # ------------------------------------------------------------------
-    # Границы платы
-    # ------------------------------------------------------------------
     def _get_board_bounds(self) -> tuple[float, float, float, float]:
         edge = [d for d in self.board.drawings if d.layer == "Edge.Cuts"]
         if not edge:
@@ -748,9 +623,6 @@ class AutoPlacer:
                 ys.extend((drawing.y1, drawing.y2))
         return min(xs), min(ys), max(xs), max(ys)
 
-    # ------------------------------------------------------------------
-    # Геометрия корпусов
-    # ------------------------------------------------------------------
     @staticmethod
     def _transform_point(
         x: float, y: float, angle_deg: float, mirrored: bool
@@ -771,7 +643,6 @@ class AutoPlacer:
         return footprint.po_rotation / 10.0, footprint.po_layer == 0
 
     def _local_graphic_points(self, idx: int) -> list[tuple[float, float]]:
-        """Вернуть характерные точки графики корпуса без падов."""
         footprint = self.modules[idx]
         points: list[tuple[float, float]] = []
 
@@ -799,13 +670,6 @@ class AutoPlacer:
 
     @staticmethod
     def _pad_half_extents(pad) -> tuple[float, float]:
-        """Полуразмеры пада в координатах платы с учётом его угла.
-
-        Угол pad_angle в legacy .brd хранится в десятых долях градуса.
-        Для прямоугольных, овальных и трапециевидных падов используется
-        ограничивающий прямоугольник повернутых width/height. Для круглого
-        пада ориентация не влияет на габариты.
-        """
         width = max(abs(float(pad.width)), 0.01)
         height = max(abs(float(pad.height)), 0.01)
         shape = str(pad.shape).upper()
@@ -826,12 +690,6 @@ class AutoPlacer:
     def _local_bbox(
         self, idx: int
     ) -> tuple[float, float, float, float] | None:
-        """Bounding Box корпуса относительно origin после transform.
-
-        Центры падов проходят через трансформацию корпуса. Размеры падов
-        учитываются отдельно в координатах платы, поскольку pad_angle
-        является абсолютным углом пада на плате.
-        """
         if self._bbox_computed[idx]:
             return self._local_bbox_cache[idx]
 
@@ -876,12 +734,6 @@ class AutoPlacer:
         y: float,
         include_clearance: bool = True,
     ) -> tuple[float, float, float, float]:
-        """Абсолютный bbox.
-
-        При include_clearance=True расширяет bbox на B/2 с каждой стороны.
-        Поэтому два таких bbox не пересекаются, только если фактический зазор
-        между корпусами не меньше B.
-        """
         half_clearance = self.min_clearance / 2.0 if include_clearance else 0.0
         bbox = self._local_bbox(idx)
 
@@ -903,7 +755,6 @@ class AutoPlacer:
         )
 
     def _get_component_size(self, idx: int) -> float:
-        """Площадь Bounding Box без межкорпусного зазора B."""
         cached = self._sizes[idx]
         if cached is not None:
             return cached
@@ -940,7 +791,6 @@ class AutoPlacer:
         return False
 
     def _in_bounds(self, idx: int, x: float, y: float) -> bool:
-        """Проверка физического bbox с отступом A, без расширения на B."""
         bbox = self._get_component_bbox(
             idx, x, y, include_clearance=False
         )
@@ -954,9 +804,6 @@ class AutoPlacer:
             and bbox[3] <= b_max_y - margin + eps
         )
 
-    # ------------------------------------------------------------------
-    # Начальный фиксированный корпус
-    # ------------------------------------------------------------------
     def _place_anchor(self) -> None:
         if self.n == 0:
             return
@@ -999,9 +846,6 @@ class AutoPlacer:
 
         self._commit_placement(anchor_idx, x, y)
 
-    # ------------------------------------------------------------------
-    # Вычисление J — формулы (3.3.1), (3.3.3)–(3.3.6)
-    # ------------------------------------------------------------------
     @staticmethod
     def _calculate_J_chunk(args) -> np.ndarray:
         (
@@ -1045,10 +889,6 @@ class AutoPlacer:
         raise ValueError(f"Неизвестный критерий: {criteria}")
 
     def _calculate_J_all(self) -> np.ndarray:
-        """Рассчитать J для всех неразмещённых корпусов.
-
-        На достаточно крупных платах кандидаты разбиваются между потоками.
-        """
         if not self.unplaced_indices:
             return np.array([], dtype=np.float64)
 
@@ -1089,9 +929,6 @@ class AutoPlacer:
             if parts else np.array([], dtype=np.float64)
         )
 
-    # ------------------------------------------------------------------
-    # Генерация сетки и фильтрация R_k
-    # ------------------------------------------------------------------
     @staticmethod
     def _generate_grid_points(
         x_min: float,
@@ -1101,11 +938,6 @@ class AutoPlacer:
         step: float,
         max_positions: int,
     ) -> np.ndarray:
-        """Сформировать равномерную сетку, не превышая лимит позиций.
-
-        Если исходная сетка слишком велика, количество точек уменьшается
-        пропорционально по осям. Крайние границы остаются включёнными.
-        """
         if (
             step <= 0
             or max_positions < 1
@@ -1130,8 +962,6 @@ class AutoPlacer:
             if max_positions == 1:
                 nx = ny = 1
             elif max_positions < 4 and nx > 1 and ny > 1:
-                # При лимите 2–3 невозможно сохранить все четыре угла.
-                # Сохраняем охват по более длинной оси.
                 if x_range >= y_range:
                     nx, ny = max_positions, 1
                 else:
@@ -1197,8 +1027,6 @@ class AutoPlacer:
         )
         valid = ~overlaps.any(axis=1)
 
-        # min_center_dist — физическое ограничение между центрами,
-        # поэтому оно остаётся евклидовым независимо от целевой метрики d.
         if min_center_dist > 0:
             distances = np.linalg.norm(
                 candidates[:, None, :] - placed_positions[None, :, :],
@@ -1211,10 +1039,6 @@ class AutoPlacer:
     def _filter_candidates(
         self, chosen_idx: int, candidates: np.ndarray
     ) -> np.ndarray:
-        """Отфильтровать пересечения и минимальный зазор B в R_k.
-
-        Кандидаты делятся на блоки, которые можно проверять параллельно.
-        """
         if not len(candidates) or not self.placed_indices:
             return candidates
 
@@ -1233,10 +1057,6 @@ class AutoPlacer:
             dtype=np.float64,
         )
 
-        # Крупные чанки — меньше накладных расходов на задачи; при
-        # нескольких потоках делим так, чтобы задач было не меньше,
-        # чем workers. Порядок кандидатов внутри чанков сохраняется,
-        # результат не зависит от размера чанка.
         chunk_size = max(
             512,
             min(
@@ -1275,7 +1095,6 @@ class AutoPlacer:
         check_overlap: bool = True,
         grid_step: float | None = None,
     ) -> np.ndarray:
-        """Построить кандидатную сетку в области вокруг уже размещённых корпусов."""
         if not self.placed_indices:
             return np.empty((0, 2), dtype=np.float64)
 
@@ -1303,8 +1122,6 @@ class AutoPlacer:
             self._get_board_bounds()
         )
 
-        # A — отступ корпуса от края рабочей области.
-        # B применяется отдельно при фильтрации пересечений.
         min_x = max(
             min_x,
             board_min_x + self.board_margin - local_min_x,
@@ -1338,16 +1155,12 @@ class AutoPlacer:
             return self._filter_candidates(chosen_idx, candidates)
         return candidates
 
-    # ------------------------------------------------------------------
-    # Метрика d и оценка F
-    # ------------------------------------------------------------------
     @staticmethod
     def _distance_values(
         left: np.ndarray,
         right: np.ndarray,
         metric: DistanceMetric,
     ) -> np.ndarray:
-        """Вычислить d для евклидовой или манхэттенской метрики."""
         delta = np.asarray(left, dtype=np.float64) - np.asarray(
             right, dtype=np.float64
         )
@@ -1358,7 +1171,6 @@ class AutoPlacer:
     def _find_best_position(
         self, chosen_idx: int, candidates: np.ndarray
     ) -> tuple[float, float] | None:
-        """Выбрать позицию с минимальной длиной MST цепей корпуса."""
         if len(candidates) == 0:
             return None
 
@@ -1377,28 +1189,18 @@ class AutoPlacer:
     def _evaluate_candidates_values(
         self, idx: int, candidates: np.ndarray
     ) -> np.ndarray:
-        """Значения F для всех кандидатов.
-
-        Параллелизм выполняется внутри _candidate_net_mst_values
-        (по цепям). Пул потоков создаётся один раз на всё размещение
-        и используется и в основном этапе, и в локальной оптимизации.
-        """
         candidates = np.asarray(candidates, dtype=np.float64)
         if not len(candidates):
             return np.empty(0, dtype=np.float64)
         return self._candidate_net_mst_values(idx, candidates)
 
     def _shared_pool(self) -> ThreadPoolExecutor:
-        """Постоянный пул потоков, общий для всех этапов размещения."""
         pool = _THREAD_POOL_CACHE.get(self.max_workers)
         if pool is None:
             pool = ThreadPoolExecutor(max_workers=self.max_workers)
             _THREAD_POOL_CACHE[self.max_workers] = pool
         return pool
 
-    # ------------------------------------------------------------------
-    # Фиксация размещения и метрики
-    # ------------------------------------------------------------------
     def _commit_placement(self, idx: int, x: float, y: float) -> None:
         self.modules[idx].po_x = float(x)
         self.modules[idx].po_y = float(y)
@@ -1412,11 +1214,6 @@ class AutoPlacer:
             self.placement_order.append(self.modules[idx].name)
 
     def _calculate_connection_count(self) -> int:
-        """Количество воздушных связей: сумма (P_s - 1) по цепям с P_s >= 2.
-
-        Равняется числу звеньев ratsnest (полю Links в legacy-файле платы)
-        и числу рёбер суммы MST по всем цепям.
-        """
         return int(sum(
             len(pads) - 1
             for pads in self.net_pad_offsets.values()
@@ -1424,17 +1221,11 @@ class AutoPlacer:
         ))
 
     def _calculate_connection_pairs_count(self) -> int:
-        """Количество пар корпусов с хотя бы одной общей цепью."""
         if self.n < 2:
             return 0
         return int(np.count_nonzero(np.triu(self.C > 0.0, k=1)))
 
     def _calculate_total_weighted_origin_distance(self) -> float:
-        """Старая взвешенная оценка Σ r_ij * d_ij между origins корпусов.
-
-        Оставлена для диагностики; в результатах размещения и в целевой
-        функции не используется (не является длиной связей платы).
-        """
         if self.n < 2:
             return 0.0
 
@@ -1450,15 +1241,7 @@ class AutoPlacer:
         )
         return float(np.dot(distances, self.C[rows, cols]))
 
-    # ------------------------------------------------------------------
-    # Локальная оптимизация
-    # ------------------------------------------------------------------
     def _try_swap(self, i: int, j: int) -> bool:
-        """Попытаться обменять позиции двух корпусов.
-
-        Сравнивается суммарная длина MST цепей, затронутых обоими
-        корпусами, до и после обмена.
-        """
         if i in self.fixed_indices or j in self.fixed_indices:
             return False
 
@@ -1469,8 +1252,6 @@ class AutoPlacer:
         old_i = self.positions[i]
         old_j = self.positions[j]
 
-        # Проверяем границы до расчёта MST: обмен, при котором хотя бы
-        # один корпус выходит за рабочую область, заведомо недопустим.
         if not (
             self._in_bounds(i, *old_j)
             and self._in_bounds(j, *old_i)
@@ -1501,22 +1282,12 @@ class AutoPlacer:
         return False
 
     def _try_relocate(self, idx: int) -> bool:
-        """Попытаться переместить корпус в позицию с меньшей длиной MST.
-
-        Кандидаты оцениваются суммой длин MST цепей корпуса; позиции
-        фильтруются на пересечения с остальными корпусами.
-        """
         if idx in self.fixed_indices:
             return False
         if not self.nets_per_module[idx]:
             return False
 
         x0, y0 = self.positions[idx]
-        # Текущее значение той же функции F, что и у кандидатов: сети без
-        # падов на других корпусах не учитываются ни для текущей позиции,
-        # ни для кандидатов. Иначе порог улучшения смещается на константу
-        # (MST внутримодульных сетей) и ЛО может принять переход в
-        # позицию хуже текущей.
         old_value = float(self._candidate_net_mst_values(
             idx, np.asarray([[x0, y0]], dtype=np.float64),
         )[0])
@@ -1564,7 +1335,6 @@ class AutoPlacer:
     def _find_any_free_position(
         self, idx: int
     ) -> tuple[float, float] | None:
-        """Поиск свободной позиции по всей рабочей области платы."""
         bbox = self._local_bbox(idx)
         if bbox is None:
             return None
@@ -1598,7 +1368,6 @@ class AutoPlacer:
         return self._find_best_position(idx, valid)
 
     def _iterative_improve(self, max_passes: int = 5) -> int:
-        """Локальная оптимизация swap/relocate до max_passes проходов."""
         if self.n < 2:
             return 0
 
@@ -1625,7 +1394,6 @@ class AutoPlacer:
 
     @staticmethod
     def _module_display_name(footprint) -> str:
-        """Обозначение компонента на плате (например DD4), затем имя корпуса."""
         for text in getattr(footprint, "texts", ()):
             if getattr(text, "kind", "") != "reference":
                 continue
@@ -1637,7 +1405,6 @@ class AutoPlacer:
     def _reset_placement_state(
         self, original_positions: list[tuple[float, float]]
     ) -> None:
-        """Вернуть плату и состояние размещения к исходным координатам."""
         self.positions = list(original_positions)
         for footprint, (x, y) in zip(self.modules, original_positions):
             footprint.po_x = float(x)
@@ -1653,14 +1420,6 @@ class AutoPlacer:
     def _place_remaining_components(
         self, *, largest_first: bool = False
     ) -> list[int]:
-        """Разместить оставшиеся корпуса и вернуть те, для которых не найдено место.
-
-        В обычном режиме следующий корпус выбирается строго по выбранному
-        критерию J. В резервном режиме сначала рассматривается наибольший
-        Bounding Box; среди корпусов одинакового размера выбор по-прежнему
-        выполняется критерием J. Это не меняет обычный алгоритм, а применяется
-        только после неудачной попытки разместить всю плату.
-        """
         pending: list[int] = []
 
         while self.unplaced_indices:
@@ -1709,7 +1468,6 @@ class AutoPlacer:
             else:
                 self._commit_placement(chosen_idx, *best_position)
 
-        # Повторная попытка для отложенных корпусов с более мелкой сеткой.
         retry_order = (
             sorted(
                 pending,
@@ -1743,7 +1501,6 @@ class AutoPlacer:
                     self._commit_placement(idx, *best_position)
             pending = remaining
 
-        # Последняя попытка — вся рабочая область платы.
         if pending:
             remaining = []
             retry_order = (
@@ -1765,7 +1522,6 @@ class AutoPlacer:
         return pending
 
     def _layout_is_valid(self) -> bool:
-        """Проверить границы и отсутствие пересечений между всеми корпусами."""
         if len(self.placed_indices) != self.n:
             return False
 
@@ -1777,9 +1533,6 @@ class AutoPlacer:
                 return False
         return True
 
-    # ------------------------------------------------------------------
-    # Основной цикл авторазмещения
-    # ------------------------------------------------------------------
     def run(self) -> PlacementResult:
         started = time.perf_counter()
 
@@ -1823,9 +1576,6 @@ class AutoPlacer:
         pending = self._place_remaining_components(largest_first=False)
         recovery_used = False
 
-        # Если критерий связности оставил крупный корпус без свободного места,
-        # повторяем размещение с резервным порядком: крупные корпуса первыми.
-        # Внутри группы равных по площади корпусов снова действует выбранный J.
         if pending:
             recovery_used = True
             self._reset_placement_state(original_positions)
@@ -1836,9 +1586,6 @@ class AutoPlacer:
             failed_names = [
                 self._module_display_name(self.modules[idx]) for idx in pending
             ]
-            # Не оставляем частично переставленную плату, в которой корпуса,
-            # не прошедшие размещение, остались бы на прежних координатах и
-            # могли бы перекрываться с уже перемещёнными элементами.
             self._reset_placement_state(original_positions)
             elapsed = time.perf_counter() - started
             self.failed_to_place = list(failed_names)
@@ -1860,11 +1607,8 @@ class AutoPlacer:
 
         self.failed_to_place.clear()
 
-        # Замер после последовательного этапа, до локальной оптимизации.
         after_placement_length = self._calculate_total_connection_length()
 
-        # ЛО выполняется отдельной фазой и использует ту же выбранную
-        # метрику d внутри MST каждой цепи.
         self._iterative_improve(max_passes=5)
         after_local_optimization_length = (
             self._calculate_total_connection_length()
@@ -1927,7 +1671,6 @@ def auto_place_board(
     min_clearance_mm: float = 1.0,
     max_grid_positions: int = 100_000,
 ) -> PlacementResult:
-    """Публичная обёртка над AutoPlacer.run()."""
     return AutoPlacer(
         board=board,
         grid_step_mm=grid_step_mm,
