@@ -11,7 +11,7 @@ node_modules/
 dist/
 build/
 .next/
-
+Варианты KiCAD/
 # Секреты и конфиги
 .env
 .env.local
