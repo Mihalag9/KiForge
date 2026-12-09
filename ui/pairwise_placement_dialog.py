@@ -1,8 +1,3 @@
-"""Диалог настроек и результатов размещения парными перестановками.
-
-Модуль ДОБАВЛЯЕТ отдельный пункт инструментов и не изменяет существующий
-диалог авторазмещения (``ui/auto_placement_dialog.py``).
-"""
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
@@ -29,8 +24,6 @@ from core.pairwise_placement import (
 
 
 class PairwisePlacementSettingsDialog(QDialog):
-    """Настройки варианта парных перестановок, геометрии и потоков."""
-
     COMPARE_ALL = "__compare_all__"
 
     def __init__(self, parent=None, module_count: int = 0):
@@ -43,15 +36,6 @@ class PairwisePlacementSettingsDialog(QDialog):
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(12)
 
-        description = QLabel(
-            "Итерационное улучшение размещения: обмен геометрическими "
-            "центрами корпусов и перенос в свободные узлы сетки по матрице "
-            "выигрышей ΔL (4 варианта по ТЗ). Существующее авторазмещение "
-            "по связности остаётся доступным в исходном виде."
-        )
-        description.setWordWrap(True)
-        root.addWidget(description)
-
         form = QFormLayout()
         form.setSpacing(9)
         root.addLayout(form)
@@ -62,13 +46,6 @@ class PairwisePlacementSettingsDialog(QDialog):
         self.variant_combo.addItem(
             "Сравнить все четыре варианта", self.COMPARE_ALL
         )
-        self.variant_combo.setToolTip(
-            "Матричные варианты на каждой итерации применяют пакет "
-            "независимых обменов по матрице ΔL; упорядоченные обходят "
-            "корпуса по убыванию связности и ищут лучший обмен среди "
-            "ближайших соседей. «Обновлённые» варианты дополнительно "
-            "переносят корпуса в свободные узлы сетки."
-        )
         form.addRow("Реализация алгоритма:", self.variant_combo)
 
         self.initial_combo = QComboBox()
@@ -77,12 +54,6 @@ class PairwisePlacementSettingsDialog(QDialog):
         )
         self.initial_combo.addItem(
             "Улучшить текущее размещение (притянуть к сетке)", "keep_current"
-        )
-        self.initial_combo.setToolTip(
-            "Произвольное начальное размещение — лабораторный сценарий "
-            "(улучшение «случайной» укладки). «Улучшить текущее» полезно "
-            "после размещения по связности: корпуса переносятся к ближайшим "
-            "узлам сетки и затем оптимизируются перестановками."
         )
         form.addRow("Начальное размещение:", self.initial_combo)
 
@@ -170,17 +141,6 @@ class PairwisePlacementSettingsDialog(QDialog):
         )
         form.addRow("Лимит итераций:", self.iterations_spin)
 
-        hint = QLabel(
-            "Критерий — суммарная длина минимальных связывающих деревьев "
-            "(MST) цепей по геометрическим центрам корпусов. Приращение "
-            "каждого хода считается как изменение этой длины по затронутым "
-            "цепям, поэтому размещение улучшается монотонно: ни перестановки, "
-            "ни доводка не могут ухудшить метрику."
-        )
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color: #8A93A8;")
-        root.addWidget(hint)
-
         self.buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok
             | QDialogButtonBox.StandardButton.Cancel
@@ -199,7 +159,6 @@ class PairwisePlacementSettingsDialog(QDialog):
         return self.variant_combo.currentData() == self.COMPARE_ALL
 
     def settings(self) -> dict[str, object]:
-        """Параметры в форме, ожидаемой pairwise_place_board()."""
         return {
             "directive_element": self.directive_combo.currentData(),
             "distance_metric": self.distance_combo.currentData(),
@@ -214,8 +173,6 @@ class PairwisePlacementSettingsDialog(QDialog):
 
 
 class PairwiseResultsDialog(QDialog):
-    """Таблица результатов по вариантам размещения."""
-
     COLUMNS = [
         "Вариант",
         "L до (мм)",
