@@ -126,7 +126,7 @@ class BoardWindow(QMainWindow):
         menu.addAction("Сброс масштаба", self.view.reset_zoom)
 
         menu = self.menuBar().addMenu("Инструменты")
-        self.act_auto_place = QAction("Авторазмещение компонентов…", self)
+        self.act_auto_place = QAction("Размещение по связности…", self)
         self.act_auto_place.triggered.connect(self.auto_place)
         menu.addAction(self.act_auto_place)
 
