@@ -217,7 +217,7 @@ class PlacementStatsDialog(QDialog):
         self._chk_connected.setChecked(True)
         vd.addWidget(self._chk_connected)
         self._chk_none = QCheckBox("Отсутствует")
-        self._chk_none.setChecked(False)
+        self._chk_none.setChecked(True)
         vd.addWidget(self._chk_none)
         grid.addWidget(box_directive)
 
