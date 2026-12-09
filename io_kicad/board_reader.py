@@ -1,8 +1,3 @@
-"""Чтение legacy-платы KiCad (``PCBNEW-BOARD Version 1/2``) в ``core.board``.
-
-V1 хранит координаты целыми в 1/10000 дюйма, V2 — float в мм. Файл только
-читается: ничего не сохраняется и не изменяется.
-"""
 from __future__ import annotations
 
 import re
@@ -83,10 +78,6 @@ def _mm_converter(version: int):
     return lambda token: units_to_mm(parse_int(token))
 
 
-# --------------------------------------------------------------------------
-# Простые секции
-# --------------------------------------------------------------------------
-
 def _read_key_values(lines, i, end_tag):
     values: dict[str, str] = {}
     n = len(lines)
@@ -148,15 +139,9 @@ def _read_unknown(lines, i):
     return raw, i
 
 
-# --------------------------------------------------------------------------
-# Модули
-# --------------------------------------------------------------------------
-
 def _read_board_module(lines, i, board: Board, to_mm):
     start = i
     fp, i = reader._read_module(lines, i, to_mm=to_mm)
-    # _read_module читает Po как есть (в .mod это единицы); для платы
-    # приводим абсолютную позицию к мм тем же конвертером.
     for line in lines[start:i]:
         s = line.strip()
         if s.startswith("Po "):
@@ -168,10 +153,6 @@ def _read_board_module(lines, i, board: Board, to_mm):
     board.modules.append(fp)
     return i
 
-
-# --------------------------------------------------------------------------
-# Графика платы
-# --------------------------------------------------------------------------
 
 def _read_drawsegment(lines, i, board: Board, to_mm):
     d = BoardDrawing()
@@ -217,8 +198,6 @@ def _read_track_section(lines, i, to_mm):
             continue
         if s.startswith("Po "):
             p = s.split()
-            # В $TRACK после ширины иногда стоит лишний токен -1:
-            # первые 6 чисел Po всегда shape x1 y1 x2 y2 width.
             if len(p) >= 7:
                 pending = BoardTrack(
                     shape=parse_int(p[1]),

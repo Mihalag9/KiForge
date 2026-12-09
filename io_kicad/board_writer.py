@@ -1,49 +1,28 @@
-"""Запись Board в legacy-файл платы KiCad (``PCBNEW-BOARD Version 1``).
-
-Экспорт «как есть»: файл, прочитанный ``io_kicad.board_reader.read()``,
-после записи отличается от исходного только датой в заголовке,
-комментарием ``# Created by`` и пересчитанными счётчиками в ``$GENERAL``.
-Координаты модулей берутся текущие (``po_x``/``po_y`` в мм), поэтому
-экспорт после авторазмещения или парных перестановок фиксирует результат
-размещения в .brd, который открывается и в KiCad, и в pbcad.
-
-Файл всегда пишется в формате V1 (целые координаты в 1/10000 дюйма,
-1 unit = 0.00254 мм) — KiCad читает его без предупреждений, а позиции,
-прочитанные из V1, восстанавливаются точно. Ограничение: составной номер
-слоя переходного отверстия (via) reader сворачивает до имени одного слоя,
-поэтому для плат с via слой via при экспорте может упроститься (в
-лабораторных платах дорожек и via нет; редактирования дорожек в KiForge
-тоже нет — на сценарий размещения это не влияет).
-"""
 from __future__ import annotations
 
 from datetime import datetime
 
-from core.board import Board, BoardDrawing, BoardText, BoardTrack  # noqa: F401
+from core.board import Board, BoardDrawing, BoardText, BoardTrack
 from core.board import module_pad_position
 from core.footprint import Footprint
 from .layers import BOARD_LAYER_NUM_TO_NAME
 from .units import mm_to_units
 from . import writer as mod_writer
 
-# Обратная таблица «имя слоя платы -> номер legacy-платы» (0 = B.Cu,
-# 15 = F.Cu): нумерация меди в legacy-плате обратна .mod-библиотеке.
 _BOARD_NAME_TO_NUM: dict[str, int] = {
     v: k for k, v in BOARD_LAYER_NUM_TO_NAME.items()
 }
 
 
 def board_name_to_num(name: str) -> int:
-    """Имя слоя платы -> номер; неизвестные reader именует ``L<номер>``."""
     if name in _BOARD_NAME_TO_NUM:
         return _BOARD_NAME_TO_NUM[name]
     if name.startswith("L") and name[1:].isdigit():
         return int(name[1:])
-    return 21  # F.SilkS — запасное значение, как в layers.name_to_num
+    return 21
 
 
 def write(board: Board) -> str:
-    """Собрать текст .brd из модели платы (экспорт после размещения)."""
     out: list[str] = []
     date = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
     version = board.version if board.version in (1, 2) else 1
@@ -99,12 +78,7 @@ def write(board: Board) -> str:
     return "\n".join(out) + "\n"
 
 
-# --------------------------------------------------------------------------
-# Шапка: $GENERAL / $SHEETDESCR / $SETUP / $EQUIPOT / $NCLASS
-# --------------------------------------------------------------------------
-
 def _units_bbox(board: Board):
-    """Габариты платы в units по падам, графике и текстам (для Di)."""
     xs: list[float] = []
     ys: list[float] = []
     for fp in board.modules:
@@ -125,7 +99,6 @@ def _units_bbox(board: Board):
 
 
 def _links_count(board: Board) -> int:
-    """Число связей в ratsnest: по цепи из n падов — n-1 звеньев."""
     by_net: dict[int, int] = {}
     for fp in board.modules:
         for pad in fp.pads:
@@ -144,9 +117,6 @@ def _general_lines(board: Board) -> list[str]:
     n_nets = len(board.nets)
 
     if board.general:
-        # Файл был прочитан: ключи и порядок сохраняем, пересчитываем
-        # только счётчики графики и Di. Links/NoConn не трогаем —
-        # размещение меняет координаты, но не связность.
         gen = dict(board.general)
         gen["Di"] = di
         gen["Ndraw"] = str(n_draw)
@@ -154,7 +124,6 @@ def _general_lines(board: Board) -> list[str]:
         gen["Nmodule"] = str(n_module)
         gen["Nnets"] = str(n_nets)
     else:
-        # Плата создана программно — минимальная стандартная шапка.
         gen = {
             "encoding": "utf-8",
             "LayerCount": "2",
@@ -241,16 +210,7 @@ def _equipot_lines(board: Board) -> list[str]:
     return lines
 
 
-# --------------------------------------------------------------------------
-# Модули и графика платы
-# --------------------------------------------------------------------------
-
 def _module_block(fp: Footprint) -> list[str]:
-    """$MODULE для платы: переиспользуем .mod-writer, кроме строки Po.
-
-    В .mod ``po_x``/``po_y`` лежат в file units и пишутся как есть; в
-    плате reader кладёт туда мм — конвертируем обратно в units.
-    """
     lines = mod_writer._module_lines(fp)
     po = (f"Po {mm_to_units(fp.po_x)} {mm_to_units(fp.po_y)} "
           f"{fp.po_rotation} {fp.po_layer} {fp.po_tstamp} {fp.po_flags}")
@@ -282,7 +242,6 @@ def _track_lines(t: BoardTrack) -> list[str]:
 
 
 def _textpcb_lines(t: BoardText) -> list[str]:
-    # reader: mirror = (токен == "0"), поэтому «0» воспроизводит mirrored.
     mirror = "0" if t.mirror else "1"
     return [
         "$TEXTPCB",
