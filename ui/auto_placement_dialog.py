@@ -1,4 +1,3 @@
-"""Диалог настроек алгоритма авторазмещения."""
 from __future__ import annotations
 
 from PySide6.QtWidgets import (
@@ -14,8 +13,6 @@ from PySide6.QtWidgets import (
 
 
 class AutoPlacementSettingsDialog(QDialog):
-    """Настройки anchor-компонента, метрики, геометрии и потоков."""
-
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Настройки авторазмещения")
@@ -134,27 +131,7 @@ class AutoPlacementSettingsDialog(QDialog):
         self.workers_spin.setRange(1, 12)
         self.workers_spin.setSingleStep(1)
         self.workers_spin.setValue(4)
-        self.workers_spin.setToolTip(
-            "Потоки могут использоваться при расчёте J, фильтрации Rₖ "
-            "и оценке F. Допустимый диапазон — от 1 до 12. Для маленьких "
-            "наборов часть расчётов выполняется последовательно, чтобы "
-            "избежать накладных расходов."
-        )
         form.addRow("Количество потоков:", self.workers_spin)
-
-        criterion_help = QLabel(
-            "Веса цепей рассчитываются автоматически: ωₛ = Pₛ / Pср, "
-            "где Pₛ — количество контактных площадок цепи, Pср — среднее "
-            "количество площадок по непустым цепям. Параметр связности λ "
-            "входит в формулу (3.3.2) и по умолчанию равен 0. Длина связей "
-            "в результатах — сумма MST по геометрическим центрам корпусов, "
-            "подключённых к каждой цепи (каждый корпус учитывается один раз). "
-            "Отчётная метрика евклидова, целевая функция использует выбранную "
-            "метрику d. Это оценка размещения, а не длина медных дорожек."
-        )
-        criterion_help.setWordWrap(True)
-        criterion_help.setStyleSheet("color: #8A93A8;")
-        root.addWidget(criterion_help)
 
         self.buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok
@@ -171,7 +148,6 @@ class AutoPlacementSettingsDialog(QDialog):
         root.addWidget(self.buttons)
 
     def settings(self) -> dict[str, object]:
-        """Вернуть параметры в форме, ожидаемой auto_place_board()."""
         return {
             "component_priority": self.priority_combo.currentData(),
             "anchor": self.anchor_combo.currentData(),
